@@ -1,5 +1,7 @@
 # Keyword Rank Checker
 
+Google Keyword Rank Checker — check where a domain ranks in Google search results for a given keyword.
+
 This project has two folders:
 
 - `backend`: Python FastAPI API
