@@ -1,6 +1,6 @@
 ﻿"use client";
 
-import { FormEvent, useRef, useState } from "react";
+import { ChangeEvent, FormEvent, useRef, useState } from "react";
 import {
   networkErrorMessage,
   performRankCheckWithRetry,
@@ -8,7 +8,9 @@ import {
   type RankCheckResponse,
   waitUntilScrapeReady,
 } from "../lib/api";
+import { expandRowsToChecks, splitKeywords } from "../lib/check-utils";
 import { exportQueueToExcel } from "../lib/export-excel";
+import { parseImportExcel } from "../lib/import-excel";
 
 const CHECKS_PER_PAGE = 5;
 const RESULTS_PER_PAGE = 5;
@@ -140,12 +142,14 @@ function Pagination({
 
 export default function Home() {
   const nextRowId = useRef(2);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const [rows, setRows] = useState<CheckRow[]>([createRow(INITIAL_ROW_ID)]);
   const [rowErrors, setRowErrors] = useState<Record<string, RowErrors>>({});
   const [queue, setQueue] = useState<QueueItem[]>([]);
   const [isRunning, setIsRunning] = useState(false);
   const [queueProgress, setQueueProgress] = useState({ current: 0, total: 0 });
   const [globalError, setGlobalError] = useState("");
+  const [importMessage, setImportMessage] = useState("");
   const [checksPage, setChecksPage] = useState(1);
   const [resultsPage, setResultsPage] = useState(1);
 
@@ -194,16 +198,16 @@ export default function Home() {
     rows.forEach((row) => {
       const errors: RowErrors = {};
       const domain = row.domain.trim();
-      const keyword = row.keyword.trim();
+      const keywords = splitKeywords(row.keyword);
 
-      if (!domain && !keyword) {
+      if (!domain && keywords.length === 0) {
         return;
       }
 
       if (!domain) {
         errors.domain = "Enter a domain name.";
       }
-      if (!keyword) {
+      if (keywords.length === 0) {
         errors.keyword = "Enter a keyword.";
       }
 
@@ -234,9 +238,54 @@ export default function Home() {
     setRowErrors({});
     setQueue([]);
     setGlobalError("");
+    setImportMessage("");
     setQueueProgress({ current: 0, total: 0 });
     setChecksPage(1);
     setResultsPage(1);
+  };
+
+  const handleImportClick = () => {
+    fileInputRef.current?.click();
+  };
+
+  const handleImportFile = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+
+    if (!file) {
+      return;
+    }
+
+    try {
+      const buffer = await file.arrayBuffer();
+      const result = parseImportExcel(buffer);
+
+      if (result.error) {
+        setImportMessage("");
+        setGlobalError(result.error);
+        return;
+      }
+
+      const importedRows = result.rows.map((row, index) => ({
+        id: `check-row-${index + 1}`,
+        domain: row.domain,
+        keyword: row.keyword,
+      }));
+
+      nextRowId.current = importedRows.length + 1;
+      setRows(importedRows);
+      setRowErrors({});
+      setChecksPage(1);
+      setGlobalError("");
+      setImportMessage(
+        `Imported ${importedRows.length} ${importedRows.length === 1 ? "check" : "checks"} from ${file.name}.`,
+      );
+    } catch {
+      setImportMessage("");
+      setGlobalError(
+        "Could not read the Excel file. Please upload a valid .xlsx, .xls, or .csv file.",
+      );
+    }
   };
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
@@ -246,13 +295,18 @@ export default function Home() {
       return;
     }
 
-    const checks = rows
-      .map((row) => ({
-        id: row.id,
-        domain: row.domain.trim(),
-        keyword: row.keyword.trim(),
-      }))
-      .filter((row) => row.domain && row.keyword);
+    const checks = expandRowsToChecks(
+      rows
+        .map((row) => ({
+          domain: row.domain.trim(),
+          keyword: row.keyword.trim(),
+        }))
+        .filter((row) => row.domain && row.keyword),
+    ).map((check, index) => ({
+      id: `queue-check-${index + 1}`,
+      domain: check.domain,
+      keyword: check.keyword,
+    }));
 
     const initialQueue: QueueItem[] = checks.map((check) => ({
       ...check,
@@ -409,10 +463,18 @@ export default function Home() {
             Check Your Search Ranking
           </h1>
           <p className="mt-3 text-base leading-7 text-slate-600">
-            Add multiple domain and keyword pairs. Checks run one by one in a
-            queue.
+            Add multiple domain and keyword pairs. Import from Excel or type
+            manually. Use commas for multiple keywords per domain.
           </p>
         </div>
+
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept=".xlsx,.xls,.csv"
+          className="hidden"
+          onChange={handleImportFile}
+        />
 
         <form className="space-y-5" onSubmit={handleSubmit} noValidate>
           <div className="space-y-4">
@@ -481,9 +543,12 @@ export default function Home() {
                       onChange={(event) =>
                         updateRow(row.id, { keyword: event.target.value })
                       }
-                      placeholder="best shoes online"
+                      placeholder="best shoes online, running shoes"
                       className="w-full rounded-md border border-slate-300 bg-white px-4 py-3 text-slate-950 outline-none transition focus:border-teal-600 focus:ring-2 focus:ring-teal-100 disabled:bg-slate-100"
                     />
+                    <p className="mt-1 text-xs text-slate-500">
+                      Separate multiple keywords with commas.
+                    </p>
                     {rowErrors[row.id]?.keyword ? (
                       <p className="mt-2 text-sm text-rose-700">
                         {rowErrors[row.id]?.keyword}
@@ -504,18 +569,28 @@ export default function Home() {
             disabled={isRunning}
           />
 
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
-            <button
-              type="button"
-              onClick={addRow}
-              disabled={isRunning}
-              className="rounded-md border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-800 transition hover:border-slate-400 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              + Add another check
-            </button>
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+              <button
+                type="button"
+                onClick={addRow}
+                disabled={isRunning}
+                className="rounded-md border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-800 transition hover:border-slate-400 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                + Add another check
+              </button>
+              <button
+                type="button"
+                onClick={handleImportClick}
+                disabled={isRunning}
+                className="rounded-md border border-sky-300 bg-sky-50 px-4 py-2 text-sm font-semibold text-sky-800 transition hover:border-sky-400 hover:bg-sky-100 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                Import from Excel
+              </button>
+            </div>
             <p className="text-sm text-slate-500">
-              {rows.length} {rows.length === 1 ? "check" : "checks"} added · Add
-              as many as you need
+              {rows.length} {rows.length === 1 ? "check" : "checks"} added · Excel
+              needs Domain Name and Keyword columns
             </p>
           </div>
 
@@ -638,6 +713,12 @@ export default function Home() {
               />
             </div>
           </section>
+        ) : null}
+
+        {importMessage ? (
+          <div className="mt-4 rounded-lg border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-800">
+            {importMessage}
+          </div>
         ) : null}
 
         {globalError ? (
