@@ -1,13 +1,7 @@
 ﻿"use client";
 
 import { FormEvent, useState } from "react";
-
-type SearchContext = {
-  country: string;
-  language: string;
-  device: "desktop" | "mobile";
-  location?: string | null;
-};
+import { checkRankUrl, resolveApiBaseUrl } from "../lib/api";
 
 type RankResult =
   | {
@@ -15,12 +9,10 @@ type RankResult =
       rank: number;
       page: number;
       url: string;
-      search_context?: SearchContext;
     }
   | {
       found: false;
       message?: string;
-      search_context?: SearchContext;
     };
 
 type FormErrors = {
@@ -37,46 +29,15 @@ type HistoryEntry = {
   page?: number;
   url?: string;
   message?: string;
-  context?: SearchContext;
 };
 
-type Option = {
-  label: string;
-  value: string;
-};
-
-const API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") ?? "http://localhost:8000";
-const API_URL = `${API_BASE_URL}/check-rank`;
-
-const COUNTRY_OPTIONS: Option[] = [
-  { label: "India", value: "in" },
-  { label: "United States", value: "us" },
-  { label: "United Kingdom", value: "uk" },
-  { label: "Australia", value: "au" },
-  { label: "Canada", value: "ca" },
-  { label: "United Arab Emirates", value: "ae" },
-  { label: "Singapore", value: "sg" },
-  { label: "Germany", value: "de" },
-];
-
-const LANGUAGE_OPTIONS: Option[] = [
-  { label: "English", value: "en" },
-  { label: "Hindi", value: "hi" },
-  { label: "Gujarati", value: "gu" },
-  { label: "Marathi", value: "mr" },
-  { label: "Tamil", value: "ta" },
-  { label: "Telugu", value: "te" },
-  { label: "French", value: "fr" },
-  { label: "German", value: "de" },
-];
-
-const DEFAULT_CONTEXT: SearchContext = {
-  country: "in",
-  language: "en",
-  device: "desktop",
-  location: null,
-};
+function formatDomainLabel(value: string) {
+  return value
+    .trim()
+    .replace(/^https?:\/\//i, "")
+    .replace(/^www\./i, "")
+    .replace(/\/.*$/, "");
+}
 
 function getErrorMessage(errorPayload: unknown) {
   if (
@@ -88,36 +49,27 @@ function getErrorMessage(errorPayload: unknown) {
     if (typeof detail === "string") {
       return detail;
     }
-    if (
-      detail &&
-      typeof detail === "object" &&
-      "message" in detail &&
-      typeof detail.message === "string"
-    ) {
-      return detail.message;
+    if (detail && typeof detail === "object") {
+      const message =
+        "message" in detail && typeof detail.message === "string"
+          ? detail.message
+          : null;
+      const retryAfter =
+        "retry_after_seconds" in detail &&
+        typeof detail.retry_after_seconds === "number"
+          ? detail.retry_after_seconds
+          : null;
+
+      if (message && retryAfter) {
+        return `${message} (retry in ~${retryAfter}s)`;
+      }
+      if (message) {
+        return message;
+      }
     }
   }
 
   return "Something went wrong while checking your ranking. Please try again.";
-}
-
-function optionLabel(options: Option[], value: string) {
-  return options.find((option) => option.value === value)?.label ?? value.toUpperCase();
-}
-
-function contextWithLabels(context?: SearchContext) {
-  const resolved = context ?? DEFAULT_CONTEXT;
-  return {
-    country: optionLabel(COUNTRY_OPTIONS, resolved.country),
-    language: optionLabel(LANGUAGE_OPTIONS, resolved.language),
-    device: resolved.device === "mobile" ? "Mobile" : "Desktop",
-    location: resolved.location?.trim() || "",
-  };
-}
-
-function contextBadge(context?: SearchContext) {
-  const labels = contextWithLabels(context);
-  return [labels.country, labels.device, labels.language].join(" · ");
 }
 
 function historyLabel(entry: HistoryEntry) {
@@ -135,17 +87,11 @@ function historyLabel(entry: HistoryEntry) {
 export default function Home() {
   const [domain, setDomain] = useState("");
   const [keyword, setKeyword] = useState("");
-  const [country, setCountry] = useState(DEFAULT_CONTEXT.country);
-  const [language, setLanguage] = useState(DEFAULT_CONTEXT.language);
-  const [device, setDevice] = useState<SearchContext["device"]>(DEFAULT_CONTEXT.device);
-  const [location, setLocation] = useState("");
-  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [errors, setErrors] = useState<FormErrors>({});
   const [isLoading, setIsLoading] = useState(false);
   const [result, setResult] = useState<RankResult | null>(null);
   const [errorMessage, setErrorMessage] = useState("");
   const [submitted, setSubmitted] = useState({ domain: "", keyword: "" });
-  const [submittedContext, setSubmittedContext] = useState<SearchContext>(DEFAULT_CONTEXT);
   const [history, setHistory] = useState<HistoryEntry[]>([]);
 
   const validate = () => {
@@ -180,20 +126,11 @@ export default function Home() {
   const resetCheck = () => {
     setDomain("");
     setKeyword("");
-    setLocation("");
     setErrors({});
     setResult(null);
     setErrorMessage("");
     setSubmitted({ domain: "", keyword: "" });
-    setSubmittedContext(DEFAULT_CONTEXT);
   };
-
-  const selectedContext = (): SearchContext => ({
-    country,
-    language,
-    device,
-    location: location.trim() || null,
-  });
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -204,16 +141,14 @@ export default function Home() {
 
     const trimmedDomain = domain.trim();
     const trimmedKeyword = keyword.trim();
-    const context = selectedContext();
 
     setIsLoading(true);
     setResult(null);
     setErrorMessage("");
     setSubmitted({ domain: trimmedDomain, keyword: trimmedKeyword });
-    setSubmittedContext(context);
 
     try {
-      const response = await fetch(API_URL, {
+      const response = await fetch(checkRankUrl(), {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -221,11 +156,7 @@ export default function Home() {
         body: JSON.stringify({
           domain: trimmedDomain,
           keyword: trimmedKeyword,
-          force_refresh: true,
-          country: context.country,
-          language: context.language,
-          device: context.device,
-          location: context.location || undefined,
+          force_refresh: false,
         }),
       });
 
@@ -236,9 +167,7 @@ export default function Home() {
       }
 
       const rankResult = data as RankResult;
-      const responseContext = rankResult.search_context ?? context;
       setResult(rankResult);
-      setSubmittedContext(responseContext);
       addHistoryEntry({
         domain: trimmedDomain,
         keyword: trimmedKeyword,
@@ -247,12 +176,12 @@ export default function Home() {
         page: rankResult.found ? rankResult.page : undefined,
         url: rankResult.found ? rankResult.url : undefined,
         message: rankResult.found ? undefined : rankResult.message,
-        context: responseContext,
       });
     } catch (error) {
       const isNetworkError = error instanceof TypeError;
+      const apiBaseUrl = resolveApiBaseUrl();
       const message = isNetworkError
-        ? `Cannot reach the backend at ${API_BASE_URL}. Make sure the FastAPI server is running.`
+        ? `Cannot reach the backend at ${apiBaseUrl}. Make sure the FastAPI server is running on your host PC (port ${apiBaseUrl.split(":").pop()}).`
         : error instanceof Error
           ? error.message
           : "Unable to connect to the ranking API. Make sure the backend is running.";
@@ -263,7 +192,6 @@ export default function Home() {
         keyword: trimmedKeyword,
         status: "error",
         message,
-        context,
       });
     } finally {
       setIsLoading(false);
@@ -271,8 +199,6 @@ export default function Home() {
   };
 
   const showCheckAnother = result !== null || Boolean(errorMessage);
-  const resultContext = result?.search_context ?? submittedContext;
-  const labels = contextWithLabels(resultContext);
 
   return (
     <main className="flex min-h-screen items-center justify-center bg-slate-100 px-4 py-8 sm:px-6">
@@ -346,92 +272,6 @@ export default function Home() {
             ) : null}
           </div>
 
-          <div className="rounded-md border border-slate-200 bg-slate-50">
-            <button
-              type="button"
-              className="flex w-full items-center justify-between px-4 py-3 text-left text-sm font-semibold text-slate-800"
-              onClick={() => setAdvancedOpen((current) => !current)}
-              aria-expanded={advancedOpen}
-            >
-              <span>Advanced Options</span>
-              <span className="text-slate-500">{advancedOpen ? "Hide" : "Show"}</span>
-            </button>
-
-            {advancedOpen ? (
-              <div className="grid gap-4 border-t border-slate-200 p-4 sm:grid-cols-2">
-                <div>
-                  <label className="mb-2 block text-sm font-medium text-slate-800" htmlFor="country">
-                    Country
-                  </label>
-                  <select
-                    id="country"
-                    value={country}
-                    onChange={(event) => setCountry(event.target.value)}
-                    className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-slate-950 outline-none transition focus:border-teal-600 focus:ring-2 focus:ring-teal-100"
-                  >
-                    {COUNTRY_OPTIONS.map((option) => (
-                      <option key={option.value} value={option.value}>
-                        {option.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="mb-2 block text-sm font-medium text-slate-800" htmlFor="language">
-                    Language
-                  </label>
-                  <select
-                    id="language"
-                    value={language}
-                    onChange={(event) => setLanguage(event.target.value)}
-                    className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-slate-950 outline-none transition focus:border-teal-600 focus:ring-2 focus:ring-teal-100"
-                  >
-                    {LANGUAGE_OPTIONS.map((option) => (
-                      <option key={option.value} value={option.value}>
-                        {option.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <p className="mb-2 text-sm font-medium text-slate-800">Device</p>
-                  <div className="grid grid-cols-2 rounded-md border border-slate-300 bg-white p-1">
-                    {(["desktop", "mobile"] as const).map((value) => (
-                      <button
-                        key={value}
-                        type="button"
-                        onClick={() => setDevice(value)}
-                        className={`rounded px-3 py-2 text-sm font-semibold transition ${
-                          device === value
-                            ? "bg-teal-700 text-white"
-                            : "text-slate-700 hover:bg-slate-100"
-                        }`}
-                      >
-                        {value === "desktop" ? "Desktop" : "Mobile"}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div>
-                  <label className="mb-2 block text-sm font-medium text-slate-800" htmlFor="location">
-                    City/Location
-                  </label>
-                  <input
-                    id="location"
-                    type="text"
-                    value={location}
-                    onChange={(event) => setLocation(event.target.value)}
-                    placeholder="Ahmedabad, Gujarat, India"
-                    className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-slate-950 outline-none transition focus:border-teal-600 focus:ring-2 focus:ring-teal-100"
-                  />
-                </div>
-              </div>
-            ) : null}
-          </div>
-
           <div className="flex flex-col gap-3 sm:flex-row">
             <button
               type="submit"
@@ -459,9 +299,6 @@ export default function Home() {
         <div className="mt-8 min-h-24">
           {result?.found ? (
             <div className="result-reveal rounded-lg border border-emerald-200 bg-emerald-50 p-5 text-emerald-950">
-              <div className="mb-3 w-fit rounded-full bg-white/80 px-3 py-1 text-xs font-semibold text-emerald-800">
-                {contextBadge(resultContext)}
-              </div>
               <p className="text-lg font-semibold">
                 Your website is ranked #{result.rank} for &quot;
                 {submitted.keyword}&quot;
@@ -482,11 +319,8 @@ export default function Home() {
 
           {result && !result.found ? (
             <div className="result-reveal rounded-lg border border-amber-200 bg-amber-50 p-5 text-amber-950">
-              <div className="mb-3 w-fit rounded-full bg-white/80 px-3 py-1 text-xs font-semibold text-amber-800">
-                {contextBadge(resultContext)}
-              </div>
               <p className="text-lg font-semibold">
-                No website found for &quot;{submitted.domain}&quot; in the top
+                No website found for &quot;{formatDomainLabel(submitted.domain)}&quot; in the top
                 100 Google results for &quot;{submitted.keyword}&quot;
               </p>
             </div>
@@ -494,9 +328,6 @@ export default function Home() {
 
           {errorMessage ? (
             <div className="result-reveal rounded-lg border border-rose-200 bg-rose-50 p-5 text-rose-950">
-              <div className="mb-3 w-fit rounded-full bg-white/80 px-3 py-1 text-xs font-semibold text-rose-800">
-                {contextBadge(resultContext)}
-              </div>
               <p className="text-lg font-semibold">Unable to check ranking</p>
               <p className="mt-2 text-sm leading-6 text-rose-800">
                 {errorMessage}
@@ -508,13 +339,13 @@ export default function Home() {
         {(result || errorMessage) ? (
           <div className="result-reveal mt-4 rounded-md border border-slate-200 bg-slate-50 px-4 py-3 text-sm leading-6 text-slate-600">
             <p>
-              Ranking is based on a neutral Google search from {labels.country} ({labels.device}).
-              Actual rankings may vary depending on the user&apos;s location, device,
-              language, and personalization settings.
+              Ranking is based on a live Google search. Actual rankings may vary
+              depending on location, device, and personalization.
             </p>
-            {labels.location ? (
-              <p className="mt-1">Location-specific search: {labels.location}</p>
-            ) : null}
+            <p className="mt-1">
+              Wait at least 8 seconds between checks. Repeat searches for the same
+              domain and keyword are cached for 1 hour.
+            </p>
           </div>
         ) : null}
 
@@ -536,9 +367,6 @@ export default function Home() {
                       </p>
                       <p className="mt-1 text-sm text-slate-600">
                         {entry.keyword}
-                      </p>
-                      <p className="mt-1 text-xs text-slate-500">
-                        {contextBadge(entry.context)}
                       </p>
                     </div>
                     <div className="flex items-center gap-2">
@@ -585,5 +413,3 @@ export default function Home() {
     </main>
   );
 }
-
-

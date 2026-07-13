@@ -2,45 +2,63 @@ import logging
 import os
 import threading
 import time
+from contextlib import asynccontextmanager
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Literal
-from urllib.parse import urlparse
+from typing import Any
 
-import requests
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-load_dotenv()
-
-app = FastAPI(title="Keyword API")
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-        "http://localhost:3001",
-        "http://127.0.0.1:3001",
-    ],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+from app.google_scraper import (
+    GoogleBlockedError,
+    build_google_url,
+    close_browser_session,
+    find_domain_rank,
+    max_results_limit,
+    normalize_domain,
+    page_delay_seconds,
+    search_country,
+    search_language,
+)
+from app.playwright_setup import ensure_browsers_path
+from app.scrape_guard import (
+    ScrapeBusyError,
+    ScrapeCooldownError,
+    check_cooldown_seconds,
+    is_scrape_active,
+    scrape_slot,
+    seconds_until_next_scrape,
 )
 
-SERPER_SEARCH_URL = "https://google.serper.dev/search"
-MAX_RESULTS = 100
-RESULTS_PER_PAGE = 10
-MIN_SERPER_REQUEST_INTERVAL_SECONDS = 0.25
+load_dotenv()
+ensure_browsers_path()
+
 CACHE_TTL_SECONDS = 60 * 60
 LOG_FILE = Path(__file__).resolve().parents[1] / "rank_checks.log"
+DEFAULT_CORS_ORIGINS = [
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "http://localhost:3001",
+    "http://127.0.0.1:3001",
+]
+DEFAULT_CORS_ORIGIN_REGEX = r"http://(localhost|127\.0\.0\.1|192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3})(:\d+)?"
 
-_rate_limit_lock = threading.Lock()
-_last_serper_request_at = 0.0
+
+def cors_allow_all() -> bool:
+    return os.getenv("CORS_ALLOW_ALL", "true").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def cors_origins() -> list[str]:
+    raw = os.getenv("CORS_ORIGINS", "").strip()
+    if not raw:
+        return DEFAULT_CORS_ORIGINS
+    return [origin.strip() for origin in raw.split(",") if origin.strip()]
+
 _cache_lock = threading.Lock()
-_rank_cache: dict[tuple[str, str, str, str, str, str], tuple[float, dict[str, Any]]] = {}
+_rank_cache: dict[tuple[str, str, str, str], tuple[float, dict[str, Any]]] = {}
 
 logger = logging.getLogger("rank_checker")
 logger.setLevel(logging.INFO)
@@ -57,89 +75,57 @@ class RankCheckRequest(BaseModel):
     domain: str = Field(..., min_length=1)
     keyword: str = Field(..., min_length=1)
     force_refresh: bool = False
-    country: str | None = None
-    language: str | None = None
-    device: Literal["desktop", "mobile"] | None = None
-    location: str | None = None
 
 
-def serper_gl() -> str:
-    return os.getenv("SERPER_GL", "in").strip() or "in"
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    yield
+    close_browser_session()
 
 
-def serper_hl() -> str:
-    return os.getenv("SERPER_HL", "en").strip() or "en"
+app = FastAPI(title="Keyword API", lifespan=lifespan)
+
+if cors_allow_all():
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+else:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cors_origins(),
+        allow_origin_regex=os.getenv("CORS_ORIGIN_REGEX", DEFAULT_CORS_ORIGIN_REGEX),
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
 
-def serper_device() -> Literal["desktop", "mobile"]:
-    value = (os.getenv("SERPER_DEVICE", "desktop").strip() or "desktop").lower()
-    return "mobile" if value == "mobile" else "desktop"
+def cache_key(domain: str, keyword: str) -> tuple[str, str, str, str]:
+    return (domain, keyword, search_country(), search_language())
 
 
-def resolve_search_context(payload: RankCheckRequest) -> dict[str, str | None]:
-    country = (payload.country or serper_gl()).strip().lower() or "in"
-    language = (payload.language or serper_hl()).strip().lower() or "en"
-    device = (payload.device or serper_device()).strip().lower()
-    location = payload.location.strip() if payload.location else None
-
-    return {
-        "country": country,
-        "language": language,
-        "device": "mobile" if device == "mobile" else "desktop",
-        "location": location or None,
-    }
-
-
-def normalize_domain(value: str) -> str:
-    normalized = value.strip().lower()
-    if not normalized:
-        raise ValueError("Domain is required.")
-
-    if "://" not in normalized:
-        normalized = f"https://{normalized}"
-
-    parsed = urlparse(normalized)
-    host = parsed.netloc or parsed.path.split("/", 1)[0]
-    host = host.split("@")[-1].split(":", 1)[0].strip(".")
-
-    if host.startswith("www."):
-        host = host[4:]
-
-    if not host or "." not in host or any(char.isspace() for char in host):
-        raise ValueError("Invalid domain. Use a value like example.com.")
-
-    return host
-
-
-def wait_for_serper_rate_limit() -> None:
-    global _last_serper_request_at
-
-    with _rate_limit_lock:
-        elapsed = time.monotonic() - _last_serper_request_at
-        delay = MIN_SERPER_REQUEST_INTERVAL_SECONDS - elapsed
-        if delay > 0:
-            time.sleep(delay)
-        _last_serper_request_at = time.monotonic()
-
-
-def get_cached_result(cache_key: tuple[str, str, str, str, str, str]) -> dict[str, Any] | None:
+def get_cached_result(key: tuple[str, str, str, str]) -> dict[str, Any] | None:
     now = time.time()
     with _cache_lock:
-        cached = _rank_cache.get(cache_key)
+        cached = _rank_cache.get(key)
         if not cached:
             return None
 
         created_at, result = cached
         if now - created_at > CACHE_TTL_SECONDS:
-            del _rank_cache[cache_key]
+            del _rank_cache[key]
             return None
 
         return deepcopy(result)
 
 
-def set_cached_result(cache_key: tuple[str, str, str, str, str, str], result: dict[str, Any]) -> None:
+def set_cached_result(key: tuple[str, str, str, str], result: dict[str, Any]) -> None:
     with _cache_lock:
-        _rank_cache[cache_key] = (time.time(), deepcopy(result))
+        _rank_cache[key] = (time.time(), deepcopy(result))
 
 
 def log_rank_request(domain: str, keyword: str, result: dict[str, Any] | str) -> None:
@@ -156,61 +142,16 @@ def log_rank_request(domain: str, keyword: str, result: dict[str, Any] | str) ->
         logger.debug("Unable to write rank check log", exc_info=True)
 
 
-def serper_error_message(response: requests.Response) -> str:
-    try:
-        payload: dict[str, Any] = response.json()
-    except ValueError:
-        return "Serper API returned an unexpected error."
-
-    message = payload.get("message") or payload.get("error")
-    if response.status_code in {401, 403}:
-        return message or "Serper API key is invalid or unauthorized."
-    if response.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
-        return message or "Serper API quota or rate limit exceeded. Try again later."
-
-    return message or "Serper API request failed."
-
-
-def serper_headers(api_key: str) -> dict[str, str]:
-    return {
-        "X-API-KEY": api_key,
-        "Content-Type": "application/json",
-    }
-
-
-def result_rank(item: dict[str, Any], fallback_rank: int) -> int:
-    position = item.get("position")
-    if isinstance(position, int) and position > 0:
-        return position
-    if isinstance(position, str) and position.isdigit():
-        return int(position)
-    return fallback_rank
-
-
-def rank_page(rank: int) -> int:
-    return ((rank - 1) // RESULTS_PER_PAGE) + 1
-
-
-def debug_organic_results(organic_results: list[Any]) -> list[dict[str, Any]]:
-    debug_results = []
-    for item in organic_results:
-        if isinstance(item, dict):
-            debug_results.append(
-                {
-                    "position": item.get("position"),
-                    "title": item.get("title"),
-                    "link": item.get("link"),
-                }
-            )
-    return debug_results
-
-
-def with_debug(result: dict[str, Any], debug: bool, debug_payload: dict[str, Any]) -> dict[str, Any]:
+def with_debug(result: dict[str, Any], debug: bool) -> dict[str, Any]:
     if not debug:
         return result
 
     response = deepcopy(result)
-    response["debug"] = debug_payload
+    response["debug"] = {
+        "source": "playwright",
+        "search_gl": search_country(),
+        "search_hl": search_language(),
+    }
     return response
 
 
@@ -227,11 +168,16 @@ def health_check():
 @app.get("/config")
 def config_status():
     return {
-        "serper_api_key_configured": os.getenv("SERPER_API_KEY") not in {None, "", "your_key_here"},
-        "serper_gl": serper_gl(),
-        "serper_hl": serper_hl(),
-        "serper_device": serper_device(),
-        "requests_available": bool(requests),
+        "search_provider": "playwright",
+        "search_gl": search_country(),
+        "search_hl": search_language(),
+        "playwright_browsers_path_configured": bool(ensure_browsers_path()),
+        "cache_ttl_seconds": CACHE_TTL_SECONDS,
+        "scrape_page_delay_seconds": page_delay_seconds(),
+        "scrape_check_cooldown_seconds": check_cooldown_seconds(),
+        "scrape_max_results": max_results_limit(),
+        "scrape_active": is_scrape_active(),
+        "seconds_until_next_scrape": round(seconds_until_next_scrape(), 1),
     }
 
 
@@ -254,156 +200,92 @@ def check_rank(payload: RankCheckRequest, debug: bool = False):
             detail={"error": "Invalid keyword.", "message": "Keyword is required."},
         )
 
-    search_context = resolve_search_context(payload)
-    country = search_context["country"] or "in"
-    language = search_context["language"] or "en"
-    device = search_context["device"] or "desktop"
-    location = search_context["location"]
     normalized_keyword = " ".join(keyword.lower().split())
-    cache_key = (target_domain, normalized_keyword, country, language, device, location or "")
+    key = cache_key(target_domain, normalized_keyword)
     bypass_cache = payload.force_refresh or debug
 
     if not bypass_cache:
-        cached_result = get_cached_result(cache_key)
+        cached_result = get_cached_result(key)
         if cached_result is not None:
             log_rank_request(target_domain, keyword, {"cache": "hit", "response": cached_result})
             return cached_result
 
-    api_key = os.getenv("SERPER_API_KEY")
+    log_rank_request(
+        target_domain,
+        keyword,
+        {"scrape_request": {"search_url": build_google_url(keyword, start=0)}},
+    )
 
-    if not api_key or api_key == "your_key_here":
+    try:
+        with scrape_slot():
+            rank_result = find_domain_rank(target_domain, keyword)
+    except ScrapeBusyError as exc:
         error_result = {
-            "error": "Missing Serper API configuration.",
-            "message": "Set SERPER_API_KEY in backend/.env.",
+            "error": "Rank check in progress.",
+            "message": str(exc),
         }
         log_rank_request(target_domain, keyword, error_result)
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=error_result,
-        )
-
-    checked_count = 0
-    serper_page = 1
-    debug_payload: dict[str, Any] = {
-        "serper_requests": [],
-        "serper_responses": [],
-        "organic_results": [],
-    }
-
-    while checked_count < MAX_RESULTS:
-        wait_for_serper_rate_limit()
-        serper_request = {
-            "q": keyword,
-            "num": MAX_RESULTS,
-            "page": serper_page,
-            "gl": country,
-            "hl": language,
-            "device": device,
+        ) from exc
+    except ScrapeCooldownError as exc:
+        retry_after = int(exc.retry_after_seconds + 0.999)
+        error_result = {
+            "error": "Please wait before checking again.",
+            "message": str(exc),
+            "retry_after_seconds": retry_after,
         }
-        if location:
-            serper_request["location"] = location
-        log_rank_request(target_domain, keyword, {"serper_request": serper_request})
+        log_rank_request(target_domain, keyword, error_result)
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=error_result,
+        ) from exc
+    except GoogleBlockedError as exc:
+        close_browser_session()
+        error_result = {
+            "error": "Google blocked the request.",
+            "message": str(exc),
+        }
+        log_rank_request(target_domain, keyword, error_result)
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=error_result,
+        ) from exc
+    except Exception as exc:
+        close_browser_session()
+        error_result = {
+            "error": "Google scrape failed.",
+            "message": "Unable to fetch Google search results. Try again later.",
+        }
+        log_rank_request(target_domain, keyword, {**error_result, "detail": str(exc)})
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=error_result,
+        ) from exc
 
-        try:
-            response = requests.post(
-                SERPER_SEARCH_URL,
-                headers=serper_headers(api_key),
-                json=serper_request,
-                timeout=10,
-            )
-        except requests.Timeout as exc:
-            error_result = {
-                "error": "Serper API timeout.",
-                "message": "The request to Serper timed out.",
-            }
-            log_rank_request(target_domain, keyword, error_result)
-            raise HTTPException(
-                status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-                detail=error_result,
-            ) from exc
-        except requests.RequestException as exc:
-            error_result = {
-                "error": "Serper API network error.",
-                "message": "Unable to reach Serper API.",
-            }
-            log_rank_request(target_domain, keyword, error_result)
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=error_result,
-            ) from exc
+    if rank_result.found:
+        result = {
+            "found": True,
+            "rank": rank_result.rank,
+            "page": rank_result.page,
+            "url": rank_result.url,
+        }
+    else:
+        result = {
+            "found": False,
+            "message": rank_result.message
+            or f"No website found for this domain in the top {max_results_limit()} results.",
+            "results_scanned": rank_result.results_scanned,
+        }
 
-        if response.status_code != status.HTTP_200_OK:
-            response_status = (
-                status.HTTP_429_TOO_MANY_REQUESTS
-                if response.status_code == status.HTTP_429_TOO_MANY_REQUESTS
-                else status.HTTP_502_BAD_GATEWAY
-            )
-            error_result = {
-                "error": "Serper API error.",
-                "message": serper_error_message(response),
-            }
-            log_rank_request(target_domain, keyword, error_result)
-            raise HTTPException(
-                status_code=response_status,
-                detail=error_result,
-            )
+    should_cache = not bypass_cache and (rank_result.found or rank_result.results_scanned > 0)
+    if should_cache:
+        set_cached_result(key, result)
 
-        data = response.json()
-        organic_results = data.get("organic", [])
-        if debug:
-            debug_payload["serper_requests"].append(serper_request)
-            debug_payload["serper_responses"].append(data)
-            debug_payload["organic_results"].extend(debug_organic_results(organic_results))
+    debug_result = with_debug(result, debug)
+    if debug:
+        debug_result["debug"]["search_url"] = build_google_url(keyword, start=0)
 
-        if not organic_results:
-            break
-
-        for item in organic_results:
-            if checked_count >= MAX_RESULTS:
-                break
-            if not isinstance(item, dict):
-                continue
-
-            checked_count += 1
-            matched_url = item.get("link")
-            if not matched_url:
-                continue
-
-            try:
-                result_domain = normalize_domain(matched_url)
-            except ValueError:
-                continue
-
-            rank = result_rank(item, checked_count)
-            if rank > MAX_RESULTS:
-                continue
-
-            if result_domain == target_domain:
-                result = {
-                    "found": True,
-                    "rank": rank,
-                    "page": rank_page(rank),
-                    "url": matched_url,
-                    "search_context": search_context,
-                }
-                if not bypass_cache:
-                    set_cached_result(cache_key, result)
-                debug_result = with_debug(result, debug, debug_payload)
-                log_rank_request(target_domain, keyword, debug_result)
-                return debug_result
-
-        if len(organic_results) >= MAX_RESULTS:
-            break
-
-        serper_page += 1
-
-    result = {
-        "found": False,
-        "message": "No website found for this domain in the top 100 results.",
-        "search_context": search_context,
-    }
-    if not bypass_cache:
-        set_cached_result(cache_key, result)
-    debug_result = with_debug(result, debug, debug_payload)
     log_rank_request(target_domain, keyword, debug_result)
     return debug_result
