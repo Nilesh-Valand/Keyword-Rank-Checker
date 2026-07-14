@@ -1,12 +1,17 @@
 ﻿"use client";
 
-import { ChangeEvent, FormEvent, useRef, useState } from "react";
+import { ChangeEvent, FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import {
+  clearActiveJobId,
+  createRankJob,
+  fetchActiveRankJob,
+  fetchRankJob,
+  loadActiveJobId,
   networkErrorMessage,
-  performRankCheckWithRetry,
-  RankCheckError,
-  type RankCheckResponse,
-  waitUntilScrapeReady,
+  stopRankJob,
+  stopRankJobItem,
+  type JobItem,
+  type RankJob,
 } from "../lib/api";
 import { expandRowsToChecks, splitKeywords } from "../lib/check-utils";
 import { exportQueueToExcel } from "../lib/export-excel";
@@ -14,6 +19,7 @@ import { parseImportExcel } from "../lib/import-excel";
 
 const CHECKS_PER_PAGE = 5;
 const RESULTS_PER_PAGE = 5;
+const POLL_INTERVAL_MS = 2000;
 
 type CheckRow = {
   id: string;
@@ -26,7 +32,14 @@ type RowErrors = {
   keyword?: string;
 };
 
-type QueueStatus = "pending" | "waiting" | "running" | "found" | "not-found" | "error";
+type QueueStatus =
+  | "pending"
+  | "waiting"
+  | "running"
+  | "found"
+  | "not-found"
+  | "error"
+  | "stopped";
 
 type QueueItem = CheckRow & {
   status: QueueStatus;
@@ -54,6 +67,35 @@ function formatDomainLabel(value: string) {
     .replace(/\/.*$/, "");
 }
 
+function mapJobItemToQueueItem(item: JobItem): QueueItem {
+  return {
+    id: item.id,
+    domain: item.domain,
+    keyword: item.keyword,
+    status: item.status,
+    rank: item.rank ?? undefined,
+    page: item.page ?? undefined,
+    url: item.url ?? undefined,
+    message: item.message ?? undefined,
+  };
+}
+
+function applyJobToUiState(job: RankJob): {
+  queue: QueueItem[];
+  isRunning: boolean;
+  progress: { current: number; total: number };
+} {
+  const isRunning = job.status === "queued" || job.status === "running";
+  return {
+    queue: job.items.map(mapJobItemToQueueItem),
+    isRunning,
+    progress: {
+      current: job.current_index,
+      total: job.total,
+    },
+  };
+}
+
 function queueStatusLabel(item: QueueItem) {
   if (item.status === "pending") {
     return "Waiting in queue";
@@ -70,6 +112,9 @@ function queueStatusLabel(item: QueueItem) {
   if (item.status === "not-found") {
     return "Not found in top 100";
   }
+  if (item.status === "stopped") {
+    return "Stopped";
+  }
   return "Error";
 }
 
@@ -83,13 +128,98 @@ function queueStatusClass(status: QueueStatus) {
   if (status === "error") {
     return "bg-rose-100 text-rose-800";
   }
+  if (status === "stopped") {
+    return "bg-slate-200 text-slate-700";
+  }
   if (status === "running") {
     return "bg-sky-100 text-sky-800";
   }
   if (status === "waiting") {
-    return "bg-violet-100 text-violet-800";
+    return "bg-amber-100 text-amber-800";
   }
   return "bg-slate-100 text-slate-600";
+}
+
+function ImportIcon({ className = "h-4 w-4" }: { className?: string }) {
+  return (
+    <svg
+      className={className}
+      viewBox="0 0 20 20"
+      fill="none"
+      aria-hidden="true"
+    >
+      <path
+        d="M10 3.5v8.75"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+      />
+      <path
+        d="M6.75 8.75 10 12.25l3.25-3.5"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M4 14.5v1.25A1.25 1.25 0 0 0 5.25 17h9.5A1.25 1.25 0 0 0 16 15.75V14.5"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+function ExportIcon({ className = "h-4 w-4" }: { className?: string }) {
+  return (
+    <svg
+      className={className}
+      viewBox="0 0 20 20"
+      fill="none"
+      aria-hidden="true"
+    >
+      <path
+        d="M10 12.5V3.75"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+      />
+      <path
+        d="M6.75 6.75 10 3.25l3.25 3.5"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M4 14.5v1.25A1.25 1.25 0 0 0 5.25 17h9.5A1.25 1.25 0 0 0 16 15.75V14.5"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+function PlusIcon({ className = "h-4 w-4" }: { className?: string }) {
+  return (
+    <svg
+      className={className}
+      viewBox="0 0 20 20"
+      fill="none"
+      aria-hidden="true"
+    >
+      <path
+        d="M10 4.5v11M4.5 10h11"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
 }
 
 type PaginationProps = {
@@ -113,26 +243,25 @@ function Pagination({
 
   return (
     <nav
-      className="flex items-center justify-between gap-3 rounded-md border border-slate-200 bg-slate-50 px-3 py-2"
+      className="flex items-center justify-between gap-3 pt-3"
       aria-label={`${label} pagination`}
     >
       <button
         type="button"
         onClick={() => onPageChange(currentPage - 1)}
         disabled={disabled || currentPage === 1}
-        className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-700 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-40"
+        className="text-sm font-medium text-slate-600 transition hover:text-teal-700 disabled:cursor-not-allowed disabled:opacity-40"
       >
         Previous
       </button>
-      <p className="text-sm text-slate-600">
-        <span className="font-semibold text-slate-900">Page {currentPage}</span>{" "}
-        of {totalPages}
+      <p className="text-xs font-medium text-slate-500">
+        Page {currentPage} of {totalPages}
       </p>
       <button
         type="button"
         onClick={() => onPageChange(currentPage + 1)}
         disabled={disabled || currentPage === totalPages}
-        className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-700 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-40"
+        className="text-sm font-medium text-slate-600 transition hover:text-teal-700 disabled:cursor-not-allowed disabled:opacity-40"
       >
         Next
       </button>
@@ -143,15 +272,121 @@ function Pagination({
 export default function Home() {
   const nextRowId = useRef(2);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const pollTimerRef = useRef<number | null>(null);
   const [rows, setRows] = useState<CheckRow[]>([createRow(INITIAL_ROW_ID)]);
   const [rowErrors, setRowErrors] = useState<Record<string, RowErrors>>({});
   const [queue, setQueue] = useState<QueueItem[]>([]);
+  const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [isRunning, setIsRunning] = useState(false);
   const [queueProgress, setQueueProgress] = useState({ current: 0, total: 0 });
   const [globalError, setGlobalError] = useState("");
   const [importMessage, setImportMessage] = useState("");
+  const [backgroundNotice, setBackgroundNotice] = useState("");
   const [checksPage, setChecksPage] = useState(1);
   const [resultsPage, setResultsPage] = useState(1);
+
+  const stopPolling = useCallback(() => {
+    if (pollTimerRef.current !== null) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }, []);
+
+  const applyJob = useCallback((job: RankJob) => {
+    const mapped = applyJobToUiState(job);
+    setQueue(mapped.queue);
+    setIsRunning(mapped.isRunning);
+    setQueueProgress(mapped.progress);
+    setActiveJobId(job.id);
+
+    // Do not auto-jump pagination here — user can browse Previous/Next freely
+    // while the queue keeps running in the background.
+
+    if (!mapped.isRunning) {
+      clearActiveJobId();
+      stopPolling();
+    }
+  }, [stopPolling]);
+
+  const startPolling = useCallback(
+    (jobId: string) => {
+      stopPolling();
+
+      const pollOnce = async () => {
+        try {
+          const job = await fetchRankJob(jobId);
+          applyJob(job);
+          if (job.status !== "queued" && job.status !== "running") {
+            clearActiveJobId();
+            stopPolling();
+          }
+        } catch (error) {
+          if (error instanceof TypeError) {
+            setGlobalError(networkErrorMessage());
+          }
+        }
+      };
+
+      void pollOnce();
+      pollTimerRef.current = window.setInterval(() => {
+        void pollOnce();
+      }, POLL_INTERVAL_MS);
+    },
+    [applyJob, stopPolling],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+
+    const restoreJob = async () => {
+      try {
+        const storedId = loadActiveJobId();
+        let job: RankJob | null = null;
+
+        if (storedId) {
+          try {
+            job = await fetchRankJob(storedId);
+          } catch {
+            clearActiveJobId();
+            job = null;
+          }
+        }
+
+        if (!job) {
+          job = await fetchActiveRankJob();
+        }
+
+        if (cancelled || !job) {
+          return;
+        }
+
+        // Only restore in-progress queues. Finished results should not return on refresh.
+        if (job.status !== "queued" && job.status !== "running") {
+          clearActiveJobId();
+          return;
+        }
+
+        applyJob(job);
+        const runningIndex = Math.max(0, job.current_index - 1);
+        setResultsPage(Math.floor(runningIndex / RESULTS_PER_PAGE) + 1);
+        setBackgroundNotice(
+          "Resumed background queue. Checks kept running after the tab was closed.",
+        );
+        startPolling(job.id);
+      } catch (error) {
+        if (!cancelled && error instanceof TypeError) {
+          // Backend may still be starting; ignore on first paint.
+        }
+      }
+    };
+
+    void restoreJob();
+
+    return () => {
+      cancelled = true;
+      stopPolling();
+    };
+  }, [applyJob, startPolling, stopPolling]);
 
   const updateRow = (id: string, patch: Partial<CheckRow>) => {
     setRows((current) =>
@@ -233,12 +468,17 @@ export default function Home() {
   };
 
   const resetForm = () => {
+    stopPolling();
+    clearActiveJobId();
+    setActiveJobId(null);
     setRows([createRow(INITIAL_ROW_ID)]);
     nextRowId.current = 2;
     setRowErrors({});
     setQueue([]);
     setGlobalError("");
     setImportMessage("");
+    setBackgroundNotice("");
+    setIsRunning(false);
     setQueueProgress({ current: 0, total: 0 });
     setChecksPage(1);
     setResultsPage(1);
@@ -278,13 +518,50 @@ export default function Home() {
       setChecksPage(1);
       setGlobalError("");
       setImportMessage(
-        `Imported ${importedRows.length} ${importedRows.length === 1 ? "check" : "checks"} from ${file.name}.`,
+        `Imported ${importedRows.length} ${importedRows.length === 1 ? "domain" : "domains"} from ${file.name}. Keywords for the same domain were merged.`,
       );
     } catch {
       setImportMessage("");
       setGlobalError(
         "Could not read the Excel file. Please upload a valid .xlsx, .xls, or .csv file.",
       );
+    }
+  };
+
+  const handleStopQueue = async () => {
+    if (!activeJobId) {
+      return;
+    }
+
+    try {
+      const job = await stopRankJob(activeJobId);
+      applyJob(job);
+      setBackgroundNotice(
+        "Queue stop requested. The current check may finish, then remaining checks are stopped.",
+      );
+    } catch (error) {
+      if (error instanceof TypeError) {
+        setGlobalError(networkErrorMessage());
+      } else if (error instanceof Error) {
+        setGlobalError(error.message);
+      }
+    }
+  };
+
+  const handleStopItem = async (itemId: string) => {
+    if (!activeJobId) {
+      return;
+    }
+
+    try {
+      const job = await stopRankJobItem(activeJobId, itemId);
+      applyJob(job);
+    } catch (error) {
+      if (error instanceof TypeError) {
+        setGlobalError(networkErrorMessage());
+      } else if (error instanceof Error) {
+        setGlobalError(error.message);
+      }
     }
   };
 
@@ -302,128 +579,35 @@ export default function Home() {
           keyword: row.keyword.trim(),
         }))
         .filter((row) => row.domain && row.keyword),
-    ).map((check, index) => ({
-      id: `queue-check-${index + 1}`,
-      domain: check.domain,
-      keyword: check.keyword,
-    }));
+    );
 
-    const initialQueue: QueueItem[] = checks.map((check) => ({
-      ...check,
-      status: "pending",
-    }));
-
-    setQueue(initialQueue);
-    setResultsPage(1);
     setGlobalError("");
+    setImportMessage("");
+    setBackgroundNotice("");
     setIsRunning(true);
     setQueueProgress({ current: 0, total: checks.length });
+    setResultsPage(1);
 
-    for (let index = 0; index < checks.length; index += 1) {
-      const check = checks[index];
-      setResultsPage(Math.floor(index / RESULTS_PER_PAGE) + 1);
-
-      if (index > 0) {
-        setQueue((current) =>
-          current.map((item) =>
-            item.id === check.id
-              ? {
-                  ...item,
-                  status: "waiting",
-                  message: "Waiting for cooldown...",
-                }
-              : item,
-          ),
-        );
-
-        await waitUntilScrapeReady((seconds) => {
-          if (seconds <= 0) {
-            return;
-          }
-          setQueue((current) =>
-            current.map((item) =>
-              item.id === check.id
-                ? {
-                    ...item,
-                    status: "waiting",
-                    message: `Starting in ${seconds}s...`,
-                  }
-                : item,
-            ),
-          );
-        });
-      }
-
-      setQueueProgress({ current: index + 1, total: checks.length });
-      setQueue((current) =>
-        current.map((item) =>
-          item.id === check.id
-            ? { ...item, status: "running", message: undefined }
-            : item,
-        ),
+    try {
+      const job = await createRankJob(checks);
+      applyJob(job);
+      setBackgroundNotice(
+        "Queue started on the server. You can close this tab — checks will keep running.",
       );
-
-      try {
-        const result: RankCheckResponse = await performRankCheckWithRetry(
-          check.domain,
-          check.keyword,
-          (seconds, message) => {
-            setQueue((current) =>
-              current.map((item) =>
-                item.id === check.id
-                  ? { ...item, status: "waiting", message }
-                  : item,
-              ),
-            );
-          },
-        );
-
-        setQueue((current) =>
-          current.map((item) => {
-            if (item.id !== check.id) {
-              return item;
-            }
-
-            if (result.found) {
-              return {
-                ...item,
-                status: "found",
-                rank: result.rank,
-                page: result.page,
-                url: result.url,
-                message: undefined,
-              };
-            }
-
-            return {
-              ...item,
-              status: "not-found",
-              message: result.message,
-              rank: undefined,
-              page: undefined,
-              url: undefined,
-            };
-          }),
-        );
-      } catch (error) {
-        const isNetworkError = error instanceof TypeError;
-        const message = isNetworkError
-          ? networkErrorMessage()
-          : error instanceof RankCheckError || error instanceof Error
-            ? error.message
-            : "Unable to check ranking.";
-
-        setQueue((current) =>
-          current.map((item) =>
-            item.id === check.id
-              ? { ...item, status: "error", message }
-              : item,
-          ),
-        );
+      startPolling(job.id);
+    } catch (error) {
+      setIsRunning(false);
+      setQueue([]);
+      setQueueProgress({ current: 0, total: 0 });
+      setBackgroundNotice("");
+      if (error instanceof TypeError) {
+        setGlobalError(networkErrorMessage());
+      } else if (error instanceof Error) {
+        setGlobalError(error.message);
+      } else {
+        setGlobalError("Unable to start the queue.");
       }
     }
-
-    setIsRunning(false);
   };
 
   const showResults = queue.length > 0;
@@ -453,21 +637,26 @@ export default function Home() {
   );
 
   return (
-    <main className="flex min-h-screen items-center justify-center bg-slate-100 px-4 py-8 sm:px-6">
-      <section className="w-full max-w-3xl rounded-lg border border-slate-200 bg-white p-6 shadow-sm sm:p-8">
-        <div className="mb-8 text-center">
-          <p className="text-sm font-semibold uppercase tracking-wide text-teal-700">
-            Google rank checker
-          </p>
-          <h1 className="mt-3 text-3xl font-bold text-slate-950 sm:text-4xl">
-            Check Your Search Ranking
-          </h1>
-          <p className="mt-3 text-base leading-7 text-slate-600">
-            Add multiple domain and keyword pairs. Import from Excel or type
-            manually. Use commas for multiple keywords per domain.
-          </p>
+    <main className="min-h-screen pb-16">
+      <header className="sticky top-0 z-10 border-b border-slate-200/80 bg-white/80 backdrop-blur">
+        <div className="mx-auto flex max-w-4xl items-center justify-between px-4 py-4 sm:px-6">
+          <div className="flex items-center gap-3">
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-teal-700 text-sm font-bold text-white">
+              KR
+            </span>
+            <div className="leading-tight">
+              <p className="text-lg font-bold tracking-tight text-slate-950">
+                KeyRank
+              </p>
+              <p className="text-xs text-slate-500">
+                Google keyword rank checker
+              </p>
+            </div>
+          </div>
         </div>
+      </header>
 
+      <div className="mx-auto max-w-4xl px-4 pt-8 sm:px-6">
         <input
           ref={fileInputRef}
           type="file"
@@ -476,143 +665,157 @@ export default function Home() {
           onChange={handleImportFile}
         />
 
-        <form className="space-y-5" onSubmit={handleSubmit} noValidate>
-          <div className="space-y-4">
-            {visibleRows.map((row, index) => {
-              const rowNumber = (checksPage - 1) * CHECKS_PER_PAGE + index + 1;
-
-              return (
-              <div
-                className="rounded-lg border border-slate-200 bg-slate-50 p-4"
-                key={row.id}
-              >
-                <div className="mb-3 flex items-center justify-between">
-                  <p className="text-sm font-semibold text-slate-700">
-                    Check #{rowNumber}
-                  </p>
-                  {rows.length > 1 ? (
-                    <button
-                      type="button"
-                      onClick={() => removeRow(row.id)}
-                      disabled={isRunning}
-                      className="text-sm font-medium text-rose-700 transition hover:text-rose-800 disabled:opacity-50"
-                    >
-                      Remove
-                    </button>
-                  ) : null}
-                </div>
-
-                <div className="grid gap-4 sm:grid-cols-2">
-                  <div>
-                    <label
-                      className="mb-2 block text-sm font-medium text-slate-800"
-                      htmlFor={`domain-${row.id}`}
-                    >
-                      Domain Name
-                    </label>
-                    <input
-                      id={`domain-${row.id}`}
-                      type="text"
-                      value={row.domain}
-                      disabled={isRunning}
-                      onChange={(event) =>
-                        updateRow(row.id, { domain: event.target.value })
-                      }
-                      placeholder="example.com"
-                      className="w-full rounded-md border border-slate-300 bg-white px-4 py-3 text-slate-950 outline-none transition focus:border-teal-600 focus:ring-2 focus:ring-teal-100 disabled:bg-slate-100"
-                    />
-                    {rowErrors[row.id]?.domain ? (
-                      <p className="mt-2 text-sm text-rose-700">
-                        {rowErrors[row.id]?.domain}
-                      </p>
-                    ) : null}
-                  </div>
-
-                  <div>
-                    <label
-                      className="mb-2 block text-sm font-medium text-slate-800"
-                      htmlFor={`keyword-${row.id}`}
-                    >
-                      Keyword
-                    </label>
-                    <input
-                      id={`keyword-${row.id}`}
-                      type="text"
-                      value={row.keyword}
-                      disabled={isRunning}
-                      onChange={(event) =>
-                        updateRow(row.id, { keyword: event.target.value })
-                      }
-                      placeholder="best shoes online, running shoes"
-                      className="w-full rounded-md border border-slate-300 bg-white px-4 py-3 text-slate-950 outline-none transition focus:border-teal-600 focus:ring-2 focus:ring-teal-100 disabled:bg-slate-100"
-                    />
-                    <p className="mt-1 text-xs text-slate-500">
-                      Separate multiple keywords with commas.
-                    </p>
-                    {rowErrors[row.id]?.keyword ? (
-                      <p className="mt-2 text-sm text-rose-700">
-                        {rowErrors[row.id]?.keyword}
-                      </p>
-                    ) : null}
-                  </div>
-                </div>
+        <form onSubmit={handleSubmit} noValidate>
+          <section className="rounded-xl border border-slate-200/80 bg-white/80 p-5 backdrop-blur sm:p-6">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <h2 className="text-sm font-semibold text-slate-950">
+                  Checks
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  {rows.length} {rows.length === 1 ? "row" : "rows"} · separate
+                  multiple keywords per row with commas
+                </p>
               </div>
-              );
-            })}
-          </div>
-
-          <Pagination
-            currentPage={checksPage}
-            totalPages={checksTotalPages}
-            onPageChange={setChecksPage}
-            label="Checks"
-            disabled={isRunning}
-          />
-
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
-              <button
-                type="button"
-                onClick={addRow}
-                disabled={isRunning}
-                className="rounded-md border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-800 transition hover:border-slate-400 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                + Add another check
-              </button>
-              <button
-                type="button"
-                onClick={handleImportClick}
-                disabled={isRunning}
-                className="rounded-md border border-sky-300 bg-sky-50 px-4 py-2 text-sm font-semibold text-sky-800 transition hover:border-sky-400 hover:bg-sky-100 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                Import from Excel
-              </button>
+              <div className="flex items-center gap-4">
+                <button
+                  type="button"
+                  onClick={handleImportClick}
+                  disabled={isRunning}
+                  className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 transition hover:text-teal-700 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <ImportIcon />
+                  Import Excel
+                </button>
+                <button
+                  type="button"
+                  onClick={addRow}
+                  disabled={isRunning}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-800 transition hover:border-slate-400 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <PlusIcon />
+                  Add check
+                </button>
+              </div>
             </div>
-            <p className="text-sm text-slate-500">
-              {rows.length} {rows.length === 1 ? "check" : "checks"} added · Excel
-              needs Domain Name and Keyword columns
-            </p>
-          </div>
 
-          <div className="flex flex-col gap-3 sm:flex-row">
+            <ul className="mt-4 divide-y divide-slate-200/70 border-t border-slate-200/70">
+              {visibleRows.map((row, index) => {
+                const rowNumber = (checksPage - 1) * CHECKS_PER_PAGE + index + 1;
+
+                return (
+                  <li className="flex gap-3 py-4 sm:gap-4" key={row.id}>
+                    <span className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-slate-100 text-xs font-semibold text-slate-500">
+                      {rowNumber}
+                    </span>
+
+                    <div className="min-w-0 flex-1">
+                      <div className="grid gap-3 sm:grid-cols-2">
+                        <div>
+                          <label
+                            className="mb-1.5 block text-xs font-medium text-slate-600"
+                            htmlFor={`domain-${row.id}`}
+                          >
+                            Domain name
+                          </label>
+                          <input
+                            id={`domain-${row.id}`}
+                            type="text"
+                            value={row.domain}
+                            disabled={isRunning}
+                            onChange={(event) =>
+                              updateRow(row.id, { domain: event.target.value })
+                            }
+                            placeholder="example.com"
+                            className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-950 outline-none transition focus:border-teal-600 focus:ring-2 focus:ring-teal-100 disabled:bg-slate-100"
+                          />
+                          {rowErrors[row.id]?.domain ? (
+                            <p className="mt-1.5 text-xs text-rose-700">
+                              {rowErrors[row.id]?.domain}
+                            </p>
+                          ) : null}
+                        </div>
+
+                        <div>
+                          <label
+                            className="mb-1.5 block text-xs font-medium text-slate-600"
+                            htmlFor={`keyword-${row.id}`}
+                          >
+                            Keyword
+                          </label>
+                          <input
+                            id={`keyword-${row.id}`}
+                            type="text"
+                            value={row.keyword}
+                            disabled={isRunning}
+                            onChange={(event) =>
+                              updateRow(row.id, { keyword: event.target.value })
+                            }
+                            placeholder="best shoes online, running shoes"
+                            className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-950 outline-none transition focus:border-teal-600 focus:ring-2 focus:ring-teal-100 disabled:bg-slate-100"
+                          />
+                          {rowErrors[row.id]?.keyword ? (
+                            <p className="mt-1.5 text-xs text-rose-700">
+                              {rowErrors[row.id]?.keyword}
+                            </p>
+                          ) : null}
+                        </div>
+                      </div>
+                    </div>
+
+                    {rows.length > 1 ? (
+                      <button
+                        type="button"
+                        onClick={() => removeRow(row.id)}
+                        disabled={isRunning}
+                        className="mt-0.5 h-fit shrink-0 text-xs font-medium text-slate-400 transition hover:text-rose-700 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        Remove
+                      </button>
+                    ) : null}
+                  </li>
+                );
+              })}
+            </ul>
+
+            <Pagination
+              currentPage={checksPage}
+              totalPages={checksTotalPages}
+              onPageChange={setChecksPage}
+              label="Checks"
+              disabled={isRunning}
+            />
+          </section>
+
+          <div className="mt-5 flex flex-col gap-3 sm:flex-row">
             <button
               type="submit"
               disabled={isRunning}
-              className="flex w-full items-center justify-center gap-3 rounded-md bg-teal-700 px-5 py-3 text-base font-semibold text-white transition hover:bg-teal-800 disabled:cursor-not-allowed disabled:bg-slate-400"
+              className="flex w-full items-center justify-center gap-2.5 rounded-md bg-teal-700 px-5 py-3 text-sm font-semibold text-white transition hover:bg-teal-800 disabled:cursor-not-allowed disabled:bg-slate-400 sm:flex-1"
             >
               {isRunning ? (
-                <span className="h-5 w-5 animate-spin rounded-full border-2 border-white border-t-transparent" />
+                <span className="pulse-soft h-2 w-2 rounded-full bg-white" />
               ) : null}
               {isRunning
                 ? `Checking ${queueProgress.current} of ${queueProgress.total}...`
                 : "Check all rankings"}
             </button>
 
+            {isRunning ? (
+              <button
+                type="button"
+                onClick={handleStopQueue}
+                className="w-full rounded-md border border-rose-300 px-5 py-3 text-sm font-semibold text-rose-700 transition hover:bg-rose-50 sm:w-auto"
+              >
+                Stop queue
+              </button>
+            ) : null}
+
             {showResults && !isRunning ? (
               <button
                 type="button"
                 onClick={resetForm}
-                className="w-full rounded-md border border-slate-300 bg-white px-5 py-3 text-base font-semibold text-slate-800 transition hover:border-slate-400 hover:bg-slate-50 sm:w-auto"
+                className="w-full rounded-md border border-slate-300 bg-white px-5 py-3 text-sm font-semibold text-slate-800 transition hover:border-slate-400 hover:bg-slate-50 sm:w-auto"
               >
                 Start new queue
               </button>
@@ -620,126 +823,166 @@ export default function Home() {
           </div>
         </form>
 
-        {showResults ? (
-          <section className="mt-8 border-t border-slate-200 pt-6">
-            <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-              <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500">
-                Queue results
-              </h2>
-              <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-                <p className="text-sm text-slate-600">
-                  {isRunning
-                    ? `Processing ${queueProgress.current} of ${queueProgress.total} (one at a time)`
-                    : `Completed ${completedCount} of ${queue.length}`}
-                </p>
-                {canExportResults ? (
-                  <button
-                    type="button"
-                    onClick={handleExportExcel}
-                    className="rounded-md border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-sm font-semibold text-emerald-800 transition hover:border-emerald-400 hover:bg-emerald-100"
-                  >
-                    Export to Excel
-                  </button>
-                ) : null}
-              </div>
-            </div>
-
-            <ul className="space-y-3">
-              {visibleQueue.map((item, index) => {
-                const queueNumber =
-                  (resultsPage - 1) * RESULTS_PER_PAGE + index + 1;
-
-                return (
-                <li
-                  className="rounded-md border border-slate-200 bg-slate-50 p-4"
-                  key={item.id}
-                >
-                  <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
-                    <div>
-                      <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-                        Queue #{queueNumber}
-                      </p>
-                      <p className="mt-1 font-medium text-slate-950">
-                        {formatDomainLabel(item.domain)}
-                      </p>
-                      <p className="mt-1 text-sm text-slate-600">
-                        {item.keyword}
-                      </p>
-                    </div>
-                    <span
-                      className={`w-fit rounded-full px-3 py-1 text-xs font-semibold ${queueStatusClass(item.status)}`}
-                    >
-                      {queueStatusLabel(item)}
-                    </span>
-                  </div>
-
-                  {item.status === "found" && item.url ? (
-                    <div className="mt-3 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-900">
-                      <p>
-                        Ranked #{item.rank} on page {item.page}
-                      </p>
-                      <a
-                        className="mt-1 block break-words underline underline-offset-4"
-                        href={item.url}
-                        target="_blank"
-                        rel="noreferrer"
-                      >
-                        {item.url}
-                      </a>
-                    </div>
-                  ) : null}
-
-                  {item.status === "not-found" ? (
-                    <p className="mt-3 text-sm text-amber-800">
-                      {item.message ||
-                        `No website found for "${formatDomainLabel(item.domain)}" in the top 100 results.`}
-                    </p>
-                  ) : null}
-
-                  {item.status === "error" && item.message ? (
-                    <p className="mt-3 text-sm text-rose-700">{item.message}</p>
-                  ) : null}
-                </li>
-                );
-              })}
-            </ul>
-
-            <div className="mt-4">
-              <Pagination
-                currentPage={resultsPage}
-                totalPages={resultsTotalPages}
-                onPageChange={setResultsPage}
-                label="Queue results"
-              />
-            </div>
-          </section>
+        {backgroundNotice ? (
+          <div className="mt-5 border-l-2 border-sky-500 bg-sky-50/60 px-4 py-3 text-sm text-sky-900">
+            {backgroundNotice}
+            {activeJobId ? (
+              <p className="mt-1 text-xs text-sky-700">Job ID: {activeJobId}</p>
+            ) : null}
+          </div>
         ) : null}
 
         {importMessage ? (
-          <div className="mt-4 rounded-lg border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-800">
+          <div className="mt-5 border-l-2 border-emerald-500 bg-emerald-50/60 px-4 py-3 text-sm text-emerald-900">
             {importMessage}
           </div>
         ) : null}
 
         {globalError ? (
-          <div className="mt-4 rounded-lg border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">
+          <div className="mt-5 border-l-2 border-rose-500 bg-rose-50/60 px-4 py-3 text-sm text-rose-900">
             {globalError}
           </div>
         ) : null}
 
         {showResults ? (
-          <div className="mt-4 rounded-md border border-slate-200 bg-slate-50 px-4 py-3 text-sm leading-6 text-slate-600">
-            <p>
-              Checks run sequentially in queue order. The next check starts
-              only after the previous one finishes.
-            </p>
-            <p className="mt-1">
-              The queue waits automatically between checks (about 8 seconds).
-              Cached domain + keyword pairs may return faster.
-            </p>
-          </div>
+          <section className="mt-8 rounded-xl border border-slate-200/80 bg-white/80 p-5 backdrop-blur sm:p-6">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <h2 className="text-sm font-semibold text-slate-950">
+                  Results
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  {isRunning
+                    ? `Processing ${queueProgress.current} of ${queueProgress.total} (background)`
+                    : `Completed ${completedCount} of ${queue.length}`}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                {isRunning && queueProgress.current > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const runningIndex = Math.max(0, queueProgress.current - 1);
+                      setResultsPage(
+                        Math.floor(runningIndex / RESULTS_PER_PAGE) + 1,
+                      );
+                    }}
+                    className="text-sm font-medium text-teal-700 transition hover:text-teal-800"
+                  >
+                    Go to current
+                  </button>
+                ) : null}
+                {canExportResults ? (
+                  <button
+                    type="button"
+                    onClick={handleExportExcel}
+                    className="inline-flex items-center justify-center gap-2 rounded-md border border-teal-700 bg-teal-700 px-3.5 py-2 text-sm font-semibold text-white transition hover:bg-teal-800"
+                  >
+                    <ExportIcon />
+                    Export Excel
+                  </button>
+                ) : null}
+              </div>
+            </div>
+
+            <ul className="mt-4 divide-y divide-slate-200/70 border-t border-slate-200/70">
+              {visibleQueue.map((item, index) => {
+                const queueNumber =
+                  (resultsPage - 1) * RESULTS_PER_PAGE + index + 1;
+                const isActiveStatus = ["pending", "waiting", "running"].includes(
+                  item.status,
+                );
+
+                return (
+                  <li className="result-reveal flex gap-3 py-4 sm:gap-4" key={item.id}>
+                    <span className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-slate-100 text-xs font-semibold text-slate-500">
+                      {queueNumber}
+                    </span>
+
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+                        <div className="min-w-0">
+                          <p className="truncate font-medium text-slate-950">
+                            {formatDomainLabel(item.domain)}
+                          </p>
+                          <p className="mt-0.5 text-sm text-slate-600">
+                            {item.keyword}
+                          </p>
+                        </div>
+                        <div className="flex flex-col items-start gap-1.5 sm:items-end">
+                          <span
+                            className={`w-fit rounded-md px-2.5 py-1 text-xs font-semibold ${queueStatusClass(item.status)} ${item.status === "running" ? "pulse-soft" : ""}`}
+                          >
+                            {queueStatusLabel(item)}
+                          </span>
+                          {isRunning && isActiveStatus ? (
+                            <button
+                              type="button"
+                              onClick={() => handleStopItem(item.id)}
+                              className="text-xs font-medium text-slate-400 transition hover:text-rose-700"
+                            >
+                              Stop this check
+                            </button>
+                          ) : null}
+                        </div>
+                      </div>
+
+                      {item.status === "stopped" ? (
+                        <p className="mt-2 text-sm text-slate-600">
+                          {item.message || "Stopped by user."}
+                        </p>
+                      ) : null}
+
+                      {item.status === "found" && item.url ? (
+                        <div className="mt-2 border-l-2 border-emerald-500 bg-emerald-50/60 px-3 py-2 text-sm text-emerald-900">
+                          <p>
+                            Ranked #{item.rank} on page {item.page}
+                          </p>
+                          <a
+                            className="mt-1 block break-words underline underline-offset-4"
+                            href={item.url}
+                            target="_blank"
+                            rel="noreferrer"
+                          >
+                            {item.url}
+                          </a>
+                        </div>
+                      ) : null}
+
+                      {item.status === "not-found" ? (
+                        <p className="mt-2 text-sm text-amber-800">
+                          {item.message ||
+                            `No website found for "${formatDomainLabel(item.domain)}" in the top 100 results.`}
+                        </p>
+                      ) : null}
+
+                      {item.status === "error" && item.message ? (
+                        <p className="mt-2 text-sm text-rose-700">{item.message}</p>
+                      ) : null}
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+
+            <Pagination
+              currentPage={resultsPage}
+              totalPages={resultsTotalPages}
+              onPageChange={setResultsPage}
+              label="Results"
+            />
+          </section>
         ) : null}
-      </section>
+
+        {showResults ? (
+          <p className="mt-5 text-sm leading-6 text-slate-500">
+            Checks run on the backend in queue order — use Stop queue to halt
+            remaining checks, or Stop this check to skip individual items.
+            Export includes only completed results, and the queue keeps
+            running even if you close this tab.
+          </p>
+        ) : null}
+      </div>
     </main>
   );
 }

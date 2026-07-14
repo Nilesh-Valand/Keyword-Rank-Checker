@@ -2,7 +2,7 @@ import * as XLSX from "xlsx";
 
 import {
   type DomainKeywordPair,
-  splitKeywords,
+  mergeRowsByDomain,
 } from "./check-utils";
 
 export type ImportExcelResult = {
@@ -42,18 +42,6 @@ function looksLikeHeader(cells: unknown[]): boolean {
   );
 }
 
-function expandImportedRow(row: DomainKeywordPair): DomainKeywordPair[] {
-  const domain = row.domain.trim();
-  if (!domain) {
-    return [];
-  }
-
-  return splitKeywords(row.keyword).map((keyword) => ({
-    domain,
-    keyword,
-  }));
-}
-
 function parseObjectRows(
   jsonRows: Record<string, unknown>[],
 ): DomainKeywordPair[] {
@@ -83,8 +71,7 @@ function parseObjectRows(
       domain: String(row[domainKey] ?? "").trim(),
       keyword: String(row[keywordKey] ?? "").trim(),
     }))
-    .filter((row) => row.domain || row.keyword)
-    .flatMap((row) => expandImportedRow(row));
+    .filter((row) => row.domain || row.keyword);
 }
 
 function parseMatrixRows(sheet: XLSX.WorkSheet): DomainKeywordPair[] {
@@ -104,8 +91,7 @@ function parseMatrixRows(sheet: XLSX.WorkSheet): DomainKeywordPair[] {
       domain: String(row[0] ?? "").trim(),
       keyword: String(row[1] ?? "").trim(),
     }))
-    .filter((row) => row.domain || row.keyword)
-    .flatMap((row) => expandImportedRow(row));
+    .filter((row) => row.domain || row.keyword);
 }
 
 export function parseImportExcel(buffer: ArrayBuffer): ImportExcelResult {
@@ -121,7 +107,7 @@ export function parseImportExcel(buffer: ArrayBuffer): ImportExcelResult {
     defval: "",
   });
 
-  const parsedRows = (() => {
+  const rawRows = (() => {
     const objectRows = parseObjectRows(jsonRows);
     if (objectRows.length > 0) {
       return objectRows;
@@ -129,13 +115,16 @@ export function parseImportExcel(buffer: ArrayBuffer): ImportExcelResult {
     return parseMatrixRows(sheet);
   })();
 
-  if (parsedRows.length === 0) {
+  // Keep one form row per domain; join all keywords as comma-separated values.
+  const rows = mergeRowsByDomain(rawRows);
+
+  if (rows.length === 0) {
     return {
       rows: [],
       error:
-        "No valid rows found. Use columns named Domain Name and Keyword, with data starting from row 2.",
+        "No valid rows found. Use columns named Domain / Domain Name and Keyword / Keywords, with data starting from row 2.",
     };
   }
 
-  return { rows: parsedRows };
+  return { rows };
 }

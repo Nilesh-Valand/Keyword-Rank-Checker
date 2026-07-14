@@ -1,4 +1,5 @@
 const DEFAULT_API_PORT = "8001";
+const ACTIVE_JOB_STORAGE_KEY = "keyword-rank-active-job-id";
 
 export function resolveApiBaseUrl(): string {
   const configured =
@@ -19,55 +20,80 @@ export function resolveApiBaseUrl(): string {
   return configured;
 }
 
-export function checkRankUrl(): string {
-  return `${resolveApiBaseUrl()}/check-rank`;
+export function jobsUrl(): string {
+  return `${resolveApiBaseUrl()}/jobs`;
 }
 
-export function configUrl(): string {
-  return `${resolveApiBaseUrl()}/config`;
+export function jobUrl(jobId: string): string {
+  return `${resolveApiBaseUrl()}/jobs/${jobId}`;
 }
 
-export type RankCheckResponse =
-  | {
-      found: true;
-      rank: number;
-      page: number;
-      url: string;
-    }
-  | {
-      found: false;
-      message?: string;
-      results_scanned?: number;
-    };
+export function activeJobUrl(): string {
+  return `${resolveApiBaseUrl()}/jobs/active`;
+}
 
-export type ApiConfig = {
-  scrape_check_cooldown_seconds: number;
-  seconds_until_next_scrape: number;
-  scrape_active: boolean;
+export type JobItemStatus =
+  | "pending"
+  | "waiting"
+  | "running"
+  | "found"
+  | "not-found"
+  | "error"
+  | "stopped";
+
+export type JobStatus =
+  | "queued"
+  | "running"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "stopped";
+
+export type JobItem = {
+  id: string;
+  domain: string;
+  keyword: string;
+  status: JobItemStatus;
+  rank?: number | null;
+  page?: number | null;
+  url?: string | null;
+  message?: string | null;
 };
 
-export class RankCheckError extends Error {
-  retryAfterSeconds: number;
-  isCooldown: boolean;
-  isBusy: boolean;
+export type RankJob = {
+  id: string;
+  status: JobStatus;
+  created_at: string;
+  updated_at: string;
+  current_index: number;
+  total: number;
+  completed_count: number;
+  error?: string | null;
+  items: JobItem[];
+};
 
-  constructor(
-    message: string,
-    options: {
-      retryAfterSeconds?: number;
-      isCooldown?: boolean;
-      isBusy?: boolean;
-    } = {},
-  ) {
-    super(message);
-    this.name = "RankCheckError";
-    this.retryAfterSeconds = options.retryAfterSeconds ?? 0;
-    this.isCooldown = options.isCooldown ?? false;
-    this.isBusy = options.isBusy ?? false;
+export function saveActiveJobId(jobId: string): void {
+  if (typeof window === "undefined") {
+    return;
   }
+  window.localStorage.setItem(ACTIVE_JOB_STORAGE_KEY, jobId);
 }
 
-function parseApiError(errorPayload: unknown): RankCheckError {
+export function loadActiveJobId(): string | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+  return window.localStorage.getItem(ACTIVE_JOB_STORAGE_KEY);
+}
+
+export function clearActiveJobId(): void {
+  if (typeof window === "undefined") {
+    return;
+  }
+  window.localStorage.removeItem(ACTIVE_JOB_STORAGE_KEY);
+}
+
+function parseErrorMessage(errorPayload: unknown): string {
   if (
     errorPayload &&
     typeof errorPayload === "object" &&
@@ -75,152 +101,90 @@ function parseApiError(errorPayload: unknown): RankCheckError {
   ) {
     const detail = errorPayload.detail;
     if (typeof detail === "string") {
-      return new RankCheckError(detail);
+      return detail;
     }
-    if (detail && typeof detail === "object") {
-      const message =
-        "message" in detail && typeof detail.message === "string"
-          ? detail.message
-          : "Rank check failed.";
-      const retryAfter =
-        "retry_after_seconds" in detail &&
-        typeof detail.retry_after_seconds === "number"
-          ? detail.retry_after_seconds
-          : 0;
-      const errorCode =
-        "error" in detail && typeof detail.error === "string"
-          ? detail.error
-          : "";
-
-      const isCooldown =
-        retryAfter > 0 || errorCode.toLowerCase().includes("wait");
-      const isBusy = errorCode.toLowerCase().includes("in progress");
-
-      return new RankCheckError(message, {
-        retryAfterSeconds: retryAfter || (isBusy ? 3 : isCooldown ? 8 : 0),
-        isCooldown,
-        isBusy,
-      });
+    if (
+      detail &&
+      typeof detail === "object" &&
+      "message" in detail &&
+      typeof detail.message === "string"
+    ) {
+      return detail.message;
     }
   }
-
-  return new RankCheckError(
-    "Something went wrong while checking your ranking. Please try again.",
-  );
+  return "Something went wrong. Please try again.";
 }
 
-export function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    window.setTimeout(resolve, ms);
-  });
-}
-
-export async function fetchApiConfig(): Promise<ApiConfig> {
-  const response = await fetch(configUrl(), { cache: "no-store" });
-  if (!response.ok) {
-    return {
-      scrape_check_cooldown_seconds: 8,
-      seconds_until_next_scrape: 0,
-      scrape_active: false,
-    };
-  }
-
-  const data = (await response.json()) as Partial<ApiConfig>;
-  return {
-    scrape_check_cooldown_seconds: data.scrape_check_cooldown_seconds ?? 8,
-    seconds_until_next_scrape: data.seconds_until_next_scrape ?? 0,
-    scrape_active: data.scrape_active ?? false,
-  };
-}
-
-export async function waitUntilScrapeReady(
-  onCountdown?: (seconds: number) => void,
-): Promise<void> {
-  while (true) {
-    const config = await fetchApiConfig();
-    const waitSeconds = Math.max(
-      0,
-      Math.ceil(config.seconds_until_next_scrape),
-    );
-
-    if (waitSeconds <= 0 && !config.scrape_active) {
-      onCountdown?.(0);
-      return;
-    }
-
-    onCountdown?.(waitSeconds);
-    await sleep(1000);
-  }
-}
-
-export async function performRankCheck(
-  domain: string,
-  keyword: string,
-  forceRefresh = false,
-): Promise<RankCheckResponse> {
-  const response = await fetch(checkRankUrl(), {
+export async function createRankJob(
+  checks: Array<{ domain: string; keyword: string }>,
+): Promise<RankJob> {
+  const response = await fetch(jobsUrl(), {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({
-      domain,
-      keyword,
-      force_refresh: forceRefresh,
-    }),
+    body: JSON.stringify({ checks }),
   });
 
   const data = await response.json().catch(() => null);
-
   if (!response.ok) {
-    throw parseApiError(data);
+    throw new Error(parseErrorMessage(data));
   }
 
-  return data as RankCheckResponse;
+  const job = data as RankJob;
+  saveActiveJobId(job.id);
+  return job;
 }
 
-export async function performRankCheckWithRetry(
-  domain: string,
-  keyword: string,
-  onWaiting?: (seconds: number, message: string) => void,
-  maxRetries = 12,
-): Promise<RankCheckResponse> {
-  for (let attempt = 0; attempt < maxRetries; attempt += 1) {
-    try {
-      return await performRankCheck(domain, keyword);
-    } catch (error) {
-      if (error instanceof TypeError) {
-        throw error;
-      }
+export async function fetchRankJob(jobId: string): Promise<RankJob> {
+  const response = await fetch(jobUrl(jobId), { cache: "no-store" });
+  const data = await response.json().catch(() => null);
 
-      const rankError =
-        error instanceof RankCheckError
-          ? error
-          : new RankCheckError(
-              error instanceof Error ? error.message : "Rank check failed.",
-            );
-
-      const shouldRetry =
-        rankError.isCooldown || rankError.isBusy || rankError.retryAfterSeconds > 0;
-
-      if (!shouldRetry || attempt >= maxRetries - 1) {
-        throw rankError;
-      }
-
-      const waitSeconds = Math.max(1, Math.ceil(rankError.retryAfterSeconds || 8));
-      for (let remaining = waitSeconds; remaining > 0; remaining -= 1) {
-        onWaiting?.(
-          remaining,
-          rankError.isBusy
-            ? "Another check is finishing. Retrying..."
-            : `Waiting ${remaining}s before retry...`,
-        );
-        await sleep(1000);
-      }
-    }
+  if (!response.ok) {
+    throw new Error(parseErrorMessage(data));
   }
 
-  throw new RankCheckError("Rank check failed after multiple retries.");
+  return data as RankJob;
+}
+
+export async function fetchActiveRankJob(): Promise<RankJob | null> {
+  const response = await fetch(activeJobUrl(), { cache: "no-store" });
+  const data = await response.json().catch(() => null);
+
+  if (!response.ok) {
+    throw new Error(parseErrorMessage(data));
+  }
+
+  if (data && typeof data === "object" && "job" in data) {
+    return (data.job as RankJob | null) ?? null;
+  }
+
+  return null;
+}
+
+export async function stopRankJob(jobId: string): Promise<RankJob> {
+  const response = await fetch(`${jobUrl(jobId)}/stop`, {
+    method: "POST",
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new Error(parseErrorMessage(data));
+  }
+  return data as RankJob;
+}
+
+export async function stopRankJobItem(
+  jobId: string,
+  itemId: string,
+): Promise<RankJob> {
+  const response = await fetch(`${jobUrl(jobId)}/items/${itemId}/stop`, {
+    method: "POST",
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new Error(parseErrorMessage(data));
+  }
+  return data as RankJob;
 }
 
 export function networkErrorMessage(): string {

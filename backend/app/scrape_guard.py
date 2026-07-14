@@ -28,11 +28,23 @@ _last_scrape_finished_at = 0.0
 
 
 def check_cooldown_seconds() -> float:
-    raw = os.getenv("SCRAPE_CHECK_COOLDOWN_SECONDS", "8").strip()
+    raw = os.getenv("SCRAPE_CHECK_COOLDOWN_SECONDS", "12").strip()
     try:
         return max(0.0, float(raw))
     except ValueError:
-        return 8.0
+        return 12.0
+
+
+def apply_rate_limit_penalty(wait_seconds: float) -> None:
+    """Force the next scrape to wait at least wait_seconds from now."""
+    global _last_scrape_finished_at
+
+    penalty = max(0.0, float(wait_seconds))
+    cooldown = check_cooldown_seconds()
+    with _guard_lock:
+        # Make remaining cooldown equal to max(current remaining, penalty).
+        desired_elapsed = max(0.0, cooldown - penalty)
+        _last_scrape_finished_at = time.monotonic() - desired_elapsed
 
 
 def is_scrape_active() -> bool:

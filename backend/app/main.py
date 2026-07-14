@@ -23,6 +23,7 @@ from app.google_scraper import (
     search_country,
     search_language,
 )
+from app.job_queue import job_manager
 from app.playwright_setup import ensure_browsers_path
 from app.scrape_guard import (
     ScrapeBusyError,
@@ -77,8 +78,18 @@ class RankCheckRequest(BaseModel):
     force_refresh: bool = False
 
 
+class JobCheckItem(BaseModel):
+    domain: str = Field(..., min_length=1)
+    keyword: str = Field(..., min_length=1)
+
+
+class CreateJobRequest(BaseModel):
+    checks: list[JobCheckItem] = Field(..., min_length=1)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    job_manager.configure(run_rank_check)
     yield
     close_browser_session()
 
@@ -155,6 +166,58 @@ def with_debug(result: dict[str, Any], debug: bool) -> dict[str, Any]:
     return response
 
 
+def run_rank_check(domain: str, keyword: str, force_refresh: bool = False) -> dict[str, Any]:
+    """Run a single rank check. Used by HTTP endpoint and background jobs."""
+    target_domain = normalize_domain(domain)
+    cleaned_keyword = keyword.strip()
+    if not cleaned_keyword:
+        raise ValueError("Keyword is required.")
+
+    normalized_keyword = " ".join(cleaned_keyword.lower().split())
+    key = cache_key(target_domain, normalized_keyword)
+
+    if not force_refresh:
+        cached_result = get_cached_result(key)
+        if cached_result is not None:
+            log_rank_request(target_domain, cleaned_keyword, {"cache": "hit", "response": cached_result})
+            return cached_result
+
+    log_rank_request(
+        target_domain,
+        cleaned_keyword,
+        {"scrape_request": {"search_url": build_google_url(cleaned_keyword, start=0)}},
+    )
+
+    with scrape_slot():
+        try:
+            rank_result = find_domain_rank(target_domain, cleaned_keyword)
+        except GoogleBlockedError:
+            close_browser_session()
+            raise
+
+    if rank_result.found:
+        result = {
+            "found": True,
+            "rank": rank_result.rank,
+            "page": rank_result.page,
+            "url": rank_result.url,
+        }
+    else:
+        result = {
+            "found": False,
+            "message": rank_result.message
+            or f"No website found for this domain in the top {max_results_limit()} results.",
+            "results_scanned": rank_result.results_scanned,
+        }
+
+    should_cache = not force_refresh and (rank_result.found or rank_result.results_scanned > 0)
+    if should_cache:
+        set_cached_result(key, result)
+
+    log_rank_request(target_domain, cleaned_keyword, result)
+    return result
+
+
 @app.get("/")
 def read_root():
     return {"message": "Keyword API is running"}
@@ -178,7 +241,88 @@ def config_status():
         "scrape_max_results": max_results_limit(),
         "scrape_active": is_scrape_active(),
         "seconds_until_next_scrape": round(seconds_until_next_scrape(), 1),
+        "background_jobs": True,
     }
+
+
+@app.post("/jobs")
+def create_job(payload: CreateJobRequest):
+    checks = [
+        {"domain": item.domain.strip(), "keyword": item.keyword.strip()}
+        for item in payload.checks
+        if item.domain.strip() and item.keyword.strip()
+    ]
+    if not checks:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "error": "Invalid checks.",
+                "message": "At least one valid domain + keyword check is required.",
+            },
+        )
+
+    try:
+        for item in checks:
+            normalize_domain(item["domain"])
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"error": "Invalid domain.", "message": str(exc)},
+        ) from exc
+
+    job = job_manager.create_job(checks)
+    return job.to_dict()
+
+
+@app.get("/jobs/active")
+def get_active_job():
+    job = job_manager.get_active_job()
+    if job is None:
+        return {"job": None}
+    return {"job": job.to_dict()}
+
+
+@app.get("/jobs/{job_id}")
+def get_job(job_id: str):
+    job = job_manager.get_job(job_id)
+    if job is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"error": "Job not found.", "message": "This queue job does not exist."},
+        )
+    return job.to_dict()
+
+
+@app.post("/jobs/{job_id}/stop")
+def stop_job(job_id: str):
+    job = job_manager.stop_job(job_id)
+    if job is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"error": "Job not found.", "message": "This queue job does not exist."},
+        )
+    return job.to_dict()
+
+
+@app.post("/jobs/{job_id}/items/{item_id}/stop")
+def stop_job_item(job_id: str, item_id: str):
+    try:
+        job = job_manager.stop_job_item(job_id, item_id)
+    except KeyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "error": "Item not found.",
+                "message": "This queue item does not exist.",
+            },
+        ) from exc
+
+    if job is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"error": "Job not found.", "message": "This queue job does not exist."},
+        )
+    return job.to_dict()
 
 
 @app.post("/check-rank")
@@ -200,25 +344,13 @@ def check_rank(payload: RankCheckRequest, debug: bool = False):
             detail={"error": "Invalid keyword.", "message": "Keyword is required."},
         )
 
-    normalized_keyword = " ".join(keyword.lower().split())
-    key = cache_key(target_domain, normalized_keyword)
-    bypass_cache = payload.force_refresh or debug
-
-    if not bypass_cache:
-        cached_result = get_cached_result(key)
-        if cached_result is not None:
-            log_rank_request(target_domain, keyword, {"cache": "hit", "response": cached_result})
-            return cached_result
-
-    log_rank_request(
-        target_domain,
-        keyword,
-        {"scrape_request": {"search_url": build_google_url(keyword, start=0)}},
-    )
-
     try:
-        with scrape_slot():
-            rank_result = find_domain_rank(target_domain, keyword)
+        result = run_rank_check(payload.domain, keyword, force_refresh=payload.force_refresh or debug)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"error": "Invalid input.", "message": str(exc)},
+        ) from exc
     except ScrapeBusyError as exc:
         error_result = {
             "error": "Rank check in progress.",
@@ -264,28 +396,7 @@ def check_rank(payload: RankCheckRequest, debug: bool = False):
             detail=error_result,
         ) from exc
 
-    if rank_result.found:
-        result = {
-            "found": True,
-            "rank": rank_result.rank,
-            "page": rank_result.page,
-            "url": rank_result.url,
-        }
-    else:
-        result = {
-            "found": False,
-            "message": rank_result.message
-            or f"No website found for this domain in the top {max_results_limit()} results.",
-            "results_scanned": rank_result.results_scanned,
-        }
-
-    should_cache = not bypass_cache and (rank_result.found or rank_result.results_scanned > 0)
-    if should_cache:
-        set_cached_result(key, result)
-
     debug_result = with_debug(result, debug)
     if debug:
         debug_result["debug"]["search_url"] = build_google_url(keyword, start=0)
-
-    log_rank_request(target_domain, keyword, debug_result)
     return debug_result

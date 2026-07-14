@@ -1,8 +1,13 @@
-"""Google SERP scraper using Playwright."""
+"""Google SERP scraper using Playwright.
+
+Playwright sync API is thread-bound. All browser work runs on a dedicated
+worker thread so HTTP requests and background jobs stay safe.
+"""
 
 from __future__ import annotations
 
 import os
+import queue
 import threading
 import time
 from dataclasses import dataclass
@@ -18,7 +23,7 @@ DEFAULT_MAX_RESULTS = 100
 RESULTS_PER_PAGE = 10
 DEFAULT_COUNTRY = "in"
 DEFAULT_LANGUAGE = "en"
-DEFAULT_PAGE_DELAY_SECONDS = 4.0
+DEFAULT_PAGE_DELAY_SECONDS = 5.0
 PAGE_LOAD_TIMEOUT_MS = 30000
 ORGANIC_WAIT_TIMEOUT_MS = 15000
 PARSE_RETRY_COUNT = 3
@@ -29,6 +34,11 @@ _browser = None
 _context = None
 _playwright = None
 _session_warmed = False
+
+_worker_lock = threading.Lock()
+_worker_thread: threading.Thread | None = None
+_work_queue: queue.Queue[tuple[str, Any] | None] = queue.Queue()
+_worker_ready = threading.Event()
 
 
 class GoogleBlockedError(Exception):
@@ -341,23 +351,34 @@ def _ensure_browser_session():
     return _context
 
 
-def close_browser_session() -> None:
+def _close_browser_session_on_worker() -> None:
     global _playwright, _browser, _context, _session_warmed
 
     with _session_lock:
-        if _context is not None:
-            _context.close()
-            _context = None
-        if _browser is not None:
-            _browser.close()
-            _browser = None
-        if _playwright is not None:
-            _playwright.stop()
-            _playwright = None
+        try:
+            if _context is not None:
+                _context.close()
+        except Exception:
+            pass
+        _context = None
+
+        try:
+            if _browser is not None:
+                _browser.close()
+        except Exception:
+            pass
+        _browser = None
+
+        try:
+            if _playwright is not None:
+                _playwright.stop()
+        except Exception:
+            pass
+        _playwright = None
         _session_warmed = False
 
 
-def find_domain_rank(domain: str, keyword: str) -> RankMatch:
+def _find_domain_rank_on_worker(domain: str, keyword: str) -> RankMatch:
     target_domain = normalize_domain(domain)
     normalized_keyword = " ".join(keyword.strip().split())
     if not normalized_keyword:
@@ -413,13 +434,90 @@ def find_domain_rank(domain: str, keyword: str) -> RankMatch:
 
                 start += RESULTS_PER_PAGE
         finally:
-            page.close()
+            try:
+                page.close()
+            except Exception:
+                pass
 
     return RankMatch(
         found=False,
         message=f"No website found for {target_domain} in the top {max_results_limit()} Google results.",
         results_scanned=checked_count,
     )
+
+
+def _playwright_worker_loop() -> None:
+    _worker_ready.set()
+    while True:
+        item = _work_queue.get()
+        if item is None:
+            _close_browser_session_on_worker()
+            break
+
+        command, payload = item
+        if command == "close":
+            done_event: threading.Event = payload
+            try:
+                _close_browser_session_on_worker()
+            finally:
+                done_event.set()
+            continue
+
+        if command == "rank":
+            domain, keyword, result_box, done_event = payload
+            try:
+                result_box["result"] = _find_domain_rank_on_worker(domain, keyword)
+            except Exception as exc:  # noqa: BLE001 - returned to caller thread
+                result_box["error"] = exc
+            finally:
+                done_event.set()
+
+
+def _ensure_playwright_worker() -> None:
+    global _worker_thread
+
+    with _worker_lock:
+        if _worker_thread is not None and _worker_thread.is_alive():
+            return
+
+        _worker_ready.clear()
+        _worker_thread = threading.Thread(
+            target=_playwright_worker_loop,
+            name="playwright-worker",
+            daemon=True,
+        )
+        _worker_thread.start()
+
+    if not _worker_ready.wait(timeout=30):
+        raise RuntimeError("Playwright worker failed to start.")
+
+
+def close_browser_session() -> None:
+    with _worker_lock:
+        worker = _worker_thread
+        alive = worker is not None and worker.is_alive()
+
+    if not alive:
+        _close_browser_session_on_worker()
+        return
+
+    done_event = threading.Event()
+    _work_queue.put(("close", done_event))
+    done_event.wait(timeout=30)
+
+
+def find_domain_rank(domain: str, keyword: str) -> RankMatch:
+    _ensure_playwright_worker()
+
+    result_box: dict[str, Any] = {}
+    done_event = threading.Event()
+    _work_queue.put(("rank", (domain, keyword, result_box, done_event)))
+    done_event.wait()
+
+    if "error" in result_box:
+        raise result_box["error"]
+
+    return result_box["result"]
 
 
 def find_domain_rank_safe(domain: str, keyword: str) -> dict[str, Any]:

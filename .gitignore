@@ -17,3 +17,4 @@ npm-debug.log*
 
 # Local
 .DS_Store
+backend/jobs/

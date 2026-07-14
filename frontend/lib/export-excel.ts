@@ -26,6 +26,9 @@ function formatRankValue(item: ExportQueueItem): string | number {
   if (item.status === "error") {
     return item.message || "Error";
   }
+  if (item.status === "stopped") {
+    return "Stopped";
+  }
   if (item.status === "running") {
     return "Checking...";
   }
@@ -39,13 +42,22 @@ export function exportQueueToExcel(
   items: ExportQueueItem[],
   filename?: string,
 ): void {
-  const rows = items.map((item) => ({
+  // Export only finished checks (successful or failed). Stopped/pending are excluded.
+  const exportable = items.filter((item) =>
+    ["found", "not-found", "error"].includes(item.status),
+  );
+
+  const rows = exportable.map((item) => ({
     "Domain Name": formatDomainLabel(item.domain),
     Keyword: item.keyword.trim(),
     Rank: formatRankValue(item),
   }));
 
-  const worksheet = XLSX.utils.json_to_sheet(rows);
+  const worksheet = XLSX.utils.json_to_sheet(
+    rows.length > 0
+      ? rows
+      : [{ "Domain Name": "", Keyword: "", Rank: "No completed checks" }],
+  );
   worksheet["!cols"] = [{ wch: 32 }, { wch: 40 }, { wch: 24 }];
 
   const workbook = XLSX.utils.book_new();
