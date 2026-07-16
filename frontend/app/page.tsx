@@ -120,24 +120,24 @@ function queueStatusLabel(item: QueueItem) {
 
 function queueStatusClass(status: QueueStatus) {
   if (status === "found") {
-    return "bg-emerald-100 text-emerald-800";
+    return "border border-emerald-500/30 bg-emerald-500/10 text-emerald-400";
   }
   if (status === "not-found") {
-    return "bg-amber-100 text-amber-800";
+    return "border border-amber-500/30 bg-amber-500/10 text-amber-400";
   }
   if (status === "error") {
-    return "bg-rose-100 text-rose-800";
+    return "border border-rose-500/30 bg-rose-500/10 text-rose-400";
   }
   if (status === "stopped") {
-    return "bg-slate-200 text-slate-700";
+    return "border border-slate-500/30 bg-slate-500/10 text-slate-400";
   }
   if (status === "running") {
-    return "bg-sky-100 text-sky-800";
+    return "status-running border border-indigo-500/40 text-indigo-300";
   }
   if (status === "waiting") {
-    return "bg-amber-100 text-amber-800";
+    return "border border-amber-500/30 bg-amber-500/10 text-amber-400";
   }
-  return "bg-slate-100 text-slate-600";
+  return "border border-slate-500/20 bg-slate-500/10 text-slate-400";
 }
 
 function ImportIcon({ className = "h-4 w-4" }: { className?: string }) {
@@ -250,7 +250,7 @@ function Pagination({
         type="button"
         onClick={() => onPageChange(currentPage - 1)}
         disabled={disabled || currentPage === 1}
-        className="text-sm font-medium text-slate-600 transition hover:text-teal-700 disabled:cursor-not-allowed disabled:opacity-40"
+        className="rounded-lg px-3 py-1.5 text-sm font-medium text-slate-400 transition hover:bg-white/5 hover:text-indigo-300 disabled:cursor-not-allowed disabled:opacity-40"
       >
         Previous
       </button>
@@ -261,7 +261,7 @@ function Pagination({
         type="button"
         onClick={() => onPageChange(currentPage + 1)}
         disabled={disabled || currentPage === totalPages}
-        className="text-sm font-medium text-slate-600 transition hover:text-teal-700 disabled:cursor-not-allowed disabled:opacity-40"
+        className="rounded-lg px-3 py-1.5 text-sm font-medium text-slate-400 transition hover:bg-white/5 hover:text-indigo-300 disabled:cursor-not-allowed disabled:opacity-40"
       >
         Next
       </button>
@@ -636,16 +636,21 @@ export default function Home() {
     resultsPage * RESULTS_PER_PAGE,
   );
 
+  const progressPercent =
+    queueProgress.total > 0
+      ? Math.round((queueProgress.current / queueProgress.total) * 100)
+      : 0;
+
   return (
     <main className="min-h-screen pb-16">
-      <header className="sticky top-0 z-10 border-b border-slate-200/80 bg-white/80 backdrop-blur">
+      <header className="sticky top-0 z-10 border-b border-white/[0.06] bg-slate-950/70 backdrop-blur-xl">
         <div className="mx-auto flex max-w-4xl items-center justify-between px-4 py-4 sm:px-6">
           <div className="flex items-center gap-3">
-            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-teal-700 text-sm font-bold text-white">
+            <span className="logo-badge flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-sm font-bold text-white">
               KR
             </span>
             <div className="leading-tight">
-              <p className="text-lg font-bold tracking-tight text-slate-950">
+              <p className="text-lg font-bold tracking-tight text-slate-100">
                 KeyRank
               </p>
               <p className="text-xs text-slate-500">
@@ -653,10 +658,24 @@ export default function Home() {
               </p>
             </div>
           </div>
+          <div className="hidden items-center gap-2 sm:flex">
+            <span className="rounded-full border border-indigo-500/20 bg-indigo-500/10 px-3 py-1 text-xs font-medium text-indigo-300">
+              SEO Analytics
+            </span>
+          </div>
         </div>
       </header>
 
-      <div className="mx-auto max-w-4xl px-4 pt-8 sm:px-6">
+      <div className="mx-auto max-w-4xl px-4 pt-10 sm:px-6">
+        <div className="mb-8 text-center sm:text-left">
+          <h1 className="text-2xl font-bold tracking-tight text-slate-100 sm:text-3xl">
+            Track your keyword rankings
+          </h1>
+          <p className="mt-2 max-w-xl text-sm leading-relaxed text-slate-400">
+            Monitor where your domains appear in Google search results. Import
+            from Excel, run checks in the background, and export your results.
+          </p>
+        </div>
         <input
           ref={fileInputRef}
           type="file"
@@ -666,10 +685,10 @@ export default function Home() {
         />
 
         <form onSubmit={handleSubmit} noValidate>
-          <section className="rounded-xl border border-slate-200/80 bg-white/80 p-5 backdrop-blur sm:p-6">
+          <section className="glass-card rounded-2xl p-5 sm:p-6">
             <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <div>
-                <h2 className="text-sm font-semibold text-slate-950">
+                <h2 className="text-sm font-semibold text-slate-100">
                   Checks
                 </h2>
                 <p className="mt-0.5 text-xs text-slate-500">
@@ -677,12 +696,12 @@ export default function Home() {
                   multiple keywords per row with commas
                 </p>
               </div>
-              <div className="flex items-center gap-4">
+              <div className="flex items-center gap-3">
                 <button
                   type="button"
                   onClick={handleImportClick}
                   disabled={isRunning}
-                  className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 transition hover:text-teal-700 disabled:cursor-not-allowed disabled:opacity-50"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-sm font-medium text-slate-300 transition hover:border-indigo-500/30 hover:bg-indigo-500/10 hover:text-indigo-300 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <ImportIcon />
                   Import Excel
@@ -691,7 +710,7 @@ export default function Home() {
                   type="button"
                   onClick={addRow}
                   disabled={isRunning}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-800 transition hover:border-slate-400 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-sm font-medium text-slate-300 transition hover:border-indigo-500/30 hover:bg-indigo-500/10 hover:text-indigo-300 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <PlusIcon />
                   Add check
@@ -699,13 +718,13 @@ export default function Home() {
               </div>
             </div>
 
-            <ul className="mt-4 divide-y divide-slate-200/70 border-t border-slate-200/70">
+            <ul className="mt-4 divide-y divide-white/[0.06] border-t border-white/[0.06]">
               {visibleRows.map((row, index) => {
                 const rowNumber = (checksPage - 1) * CHECKS_PER_PAGE + index + 1;
 
                 return (
                   <li className="flex gap-3 py-4 sm:gap-4" key={row.id}>
-                    <span className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-slate-100 text-xs font-semibold text-slate-500">
+                    <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-indigo-500/10 text-xs font-semibold text-indigo-400 ring-1 ring-indigo-500/20">
                       {rowNumber}
                     </span>
 
@@ -713,7 +732,7 @@ export default function Home() {
                       <div className="grid gap-3 sm:grid-cols-2">
                         <div>
                           <label
-                            className="mb-1.5 block text-xs font-medium text-slate-600"
+                            className="mb-1.5 block text-xs font-medium text-slate-400"
                             htmlFor={`domain-${row.id}`}
                           >
                             Domain name
@@ -727,10 +746,10 @@ export default function Home() {
                               updateRow(row.id, { domain: event.target.value })
                             }
                             placeholder="example.com"
-                            className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-950 outline-none transition focus:border-teal-600 focus:ring-2 focus:ring-teal-100 disabled:bg-slate-100"
+                            className="input-field w-full rounded-lg px-3 py-2.5 text-sm text-slate-100 placeholder:text-slate-600 disabled:cursor-not-allowed"
                           />
                           {rowErrors[row.id]?.domain ? (
-                            <p className="mt-1.5 text-xs text-rose-700">
+                            <p className="mt-1.5 text-xs text-rose-400">
                               {rowErrors[row.id]?.domain}
                             </p>
                           ) : null}
@@ -738,7 +757,7 @@ export default function Home() {
 
                         <div>
                           <label
-                            className="mb-1.5 block text-xs font-medium text-slate-600"
+                            className="mb-1.5 block text-xs font-medium text-slate-400"
                             htmlFor={`keyword-${row.id}`}
                           >
                             Keyword
@@ -752,10 +771,10 @@ export default function Home() {
                               updateRow(row.id, { keyword: event.target.value })
                             }
                             placeholder="best shoes online, running shoes"
-                            className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-950 outline-none transition focus:border-teal-600 focus:ring-2 focus:ring-teal-100 disabled:bg-slate-100"
+                            className="input-field w-full rounded-lg px-3 py-2.5 text-sm text-slate-100 placeholder:text-slate-600 disabled:cursor-not-allowed"
                           />
                           {rowErrors[row.id]?.keyword ? (
-                            <p className="mt-1.5 text-xs text-rose-700">
+                            <p className="mt-1.5 text-xs text-rose-400">
                               {rowErrors[row.id]?.keyword}
                             </p>
                           ) : null}
@@ -768,7 +787,7 @@ export default function Home() {
                         type="button"
                         onClick={() => removeRow(row.id)}
                         disabled={isRunning}
-                        className="mt-0.5 h-fit shrink-0 text-xs font-medium text-slate-400 transition hover:text-rose-700 disabled:cursor-not-allowed disabled:opacity-50"
+                        className="mt-0.5 h-fit shrink-0 rounded-lg px-2 py-1 text-xs font-medium text-slate-500 transition hover:bg-rose-500/10 hover:text-rose-400 disabled:cursor-not-allowed disabled:opacity-50"
                       >
                         Remove
                       </button>
@@ -791,7 +810,7 @@ export default function Home() {
             <button
               type="submit"
               disabled={isRunning}
-              className="flex w-full items-center justify-center gap-2.5 rounded-md bg-teal-700 px-5 py-3 text-sm font-semibold text-white transition hover:bg-teal-800 disabled:cursor-not-allowed disabled:bg-slate-400 sm:flex-1"
+              className="btn-primary flex w-full items-center justify-center gap-2.5 rounded-xl px-5 py-3.5 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-50 disabled:shadow-none sm:flex-1"
             >
               {isRunning ? (
                 <span className="pulse-soft h-2 w-2 rounded-full bg-white" />
@@ -805,7 +824,7 @@ export default function Home() {
               <button
                 type="button"
                 onClick={handleStopQueue}
-                className="w-full rounded-md border border-rose-300 px-5 py-3 text-sm font-semibold text-rose-700 transition hover:bg-rose-50 sm:w-auto"
+                className="w-full rounded-xl border border-rose-500/30 bg-rose-500/10 px-5 py-3.5 text-sm font-semibold text-rose-400 transition hover:bg-rose-500/20 sm:w-auto"
               >
                 Stop queue
               </button>
@@ -815,40 +834,55 @@ export default function Home() {
               <button
                 type="button"
                 onClick={resetForm}
-                className="w-full rounded-md border border-slate-300 bg-white px-5 py-3 text-sm font-semibold text-slate-800 transition hover:border-slate-400 hover:bg-slate-50 sm:w-auto"
+                className="w-full rounded-xl border border-white/10 bg-white/5 px-5 py-3.5 text-sm font-semibold text-slate-300 transition hover:border-white/20 hover:bg-white/10 sm:w-auto"
               >
                 Start new queue
               </button>
             ) : null}
           </div>
+
+          {isRunning && queueProgress.total > 0 ? (
+            <div className="mt-4">
+              <div className="mb-1.5 flex items-center justify-between text-xs text-slate-500">
+                <span>Progress</span>
+                <span>{progressPercent}%</span>
+              </div>
+              <div className="progress-track">
+                <div
+                  className="progress-fill"
+                  style={{ width: `${progressPercent}%` }}
+                />
+              </div>
+            </div>
+          ) : null}
         </form>
 
         {backgroundNotice ? (
-          <div className="mt-5 border-l-2 border-sky-500 bg-sky-50/60 px-4 py-3 text-sm text-sky-900">
+          <div className="mt-5 rounded-xl border border-sky-500/20 bg-sky-500/10 px-4 py-3 text-sm text-sky-300">
             {backgroundNotice}
             {activeJobId ? (
-              <p className="mt-1 text-xs text-sky-700">Job ID: {activeJobId}</p>
+              <p className="mt-1 text-xs text-sky-400/80">Job ID: {activeJobId}</p>
             ) : null}
           </div>
         ) : null}
 
         {importMessage ? (
-          <div className="mt-5 border-l-2 border-emerald-500 bg-emerald-50/60 px-4 py-3 text-sm text-emerald-900">
+          <div className="mt-5 rounded-xl border border-emerald-500/20 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-300">
             {importMessage}
           </div>
         ) : null}
 
         {globalError ? (
-          <div className="mt-5 border-l-2 border-rose-500 bg-rose-50/60 px-4 py-3 text-sm text-rose-900">
+          <div className="mt-5 rounded-xl border border-rose-500/20 bg-rose-500/10 px-4 py-3 text-sm text-rose-300">
             {globalError}
           </div>
         ) : null}
 
         {showResults ? (
-          <section className="mt-8 rounded-xl border border-slate-200/80 bg-white/80 p-5 backdrop-blur sm:p-6">
+          <section className="glass-card mt-8 rounded-2xl p-5 sm:p-6">
             <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <div>
-                <h2 className="text-sm font-semibold text-slate-950">
+                <h2 className="text-sm font-semibold text-slate-100">
                   Results
                 </h2>
                 <p className="mt-0.5 text-xs text-slate-500">
@@ -867,7 +901,7 @@ export default function Home() {
                         Math.floor(runningIndex / RESULTS_PER_PAGE) + 1,
                       );
                     }}
-                    className="text-sm font-medium text-teal-700 transition hover:text-teal-800"
+                    className="rounded-lg px-3 py-1.5 text-sm font-medium text-indigo-400 transition hover:bg-indigo-500/10 hover:text-indigo-300"
                   >
                     Go to current
                   </button>
@@ -876,7 +910,7 @@ export default function Home() {
                   <button
                     type="button"
                     onClick={handleExportExcel}
-                    className="inline-flex items-center justify-center gap-2 rounded-md border border-teal-700 bg-teal-700 px-3.5 py-2 text-sm font-semibold text-white transition hover:bg-teal-800"
+                    className="btn-primary inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold text-white"
                   >
                     <ExportIcon />
                     Export Excel
@@ -885,7 +919,7 @@ export default function Home() {
               </div>
             </div>
 
-            <ul className="mt-4 divide-y divide-slate-200/70 border-t border-slate-200/70">
+            <ul className="mt-4 divide-y divide-white/[0.06] border-t border-white/[0.06]">
               {visibleQueue.map((item, index) => {
                 const queueNumber =
                   (resultsPage - 1) * RESULTS_PER_PAGE + index + 1;
@@ -895,23 +929,23 @@ export default function Home() {
 
                 return (
                   <li className="result-reveal flex gap-3 py-4 sm:gap-4" key={item.id}>
-                    <span className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-slate-100 text-xs font-semibold text-slate-500">
+                    <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-indigo-500/10 text-xs font-semibold text-indigo-400 ring-1 ring-indigo-500/20">
                       {queueNumber}
                     </span>
 
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
                         <div className="min-w-0">
-                          <p className="truncate font-medium text-slate-950">
+                          <p className="truncate font-medium text-slate-100">
                             {formatDomainLabel(item.domain)}
                           </p>
-                          <p className="mt-0.5 text-sm text-slate-600">
+                          <p className="mt-0.5 text-sm text-slate-400">
                             {item.keyword}
                           </p>
                         </div>
                         <div className="flex flex-col items-start gap-1.5 sm:items-end">
                           <span
-                            className={`w-fit rounded-md px-2.5 py-1 text-xs font-semibold ${queueStatusClass(item.status)} ${item.status === "running" ? "pulse-soft" : ""}`}
+                            className={`w-fit rounded-lg px-2.5 py-1 text-xs font-semibold ${queueStatusClass(item.status)} ${item.status === "running" ? "pulse-soft" : ""}`}
                           >
                             {queueStatusLabel(item)}
                           </span>
@@ -919,7 +953,7 @@ export default function Home() {
                             <button
                               type="button"
                               onClick={() => handleStopItem(item.id)}
-                              className="text-xs font-medium text-slate-400 transition hover:text-rose-700"
+                              className="rounded px-2 py-0.5 text-xs font-medium text-slate-500 transition hover:bg-rose-500/10 hover:text-rose-400"
                             >
                               Stop this check
                             </button>
@@ -928,18 +962,18 @@ export default function Home() {
                       </div>
 
                       {item.status === "stopped" ? (
-                        <p className="mt-2 text-sm text-slate-600">
+                        <p className="mt-2 text-sm text-slate-400">
                           {item.message || "Stopped by user."}
                         </p>
                       ) : null}
 
                       {item.status === "found" && item.url ? (
-                        <div className="mt-2 border-l-2 border-emerald-500 bg-emerald-50/60 px-3 py-2 text-sm text-emerald-900">
-                          <p>
+                        <div className="mt-3 rounded-xl border border-emerald-500/20 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-300">
+                          <p className="font-medium">
                             Ranked #{item.rank} on page {item.page}
                           </p>
                           <a
-                            className="mt-1 block break-words underline underline-offset-4"
+                            className="mt-1.5 block break-words text-emerald-400/80 underline underline-offset-4 transition hover:text-emerald-300"
                             href={item.url}
                             target="_blank"
                             rel="noreferrer"
@@ -950,14 +984,14 @@ export default function Home() {
                       ) : null}
 
                       {item.status === "not-found" ? (
-                        <p className="mt-2 text-sm text-amber-800">
+                        <p className="mt-2 text-sm text-amber-400/90">
                           {item.message ||
                             `No website found for "${formatDomainLabel(item.domain)}" in the top 100 results.`}
                         </p>
                       ) : null}
 
                       {item.status === "error" && item.message ? (
-                        <p className="mt-2 text-sm text-rose-700">{item.message}</p>
+                        <p className="mt-2 text-sm text-rose-400">{item.message}</p>
                       ) : null}
                     </div>
                   </li>
