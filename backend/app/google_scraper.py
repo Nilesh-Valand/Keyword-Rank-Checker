@@ -16,7 +16,12 @@ from urllib.parse import parse_qs, urlencode, urlparse, unquote
 
 from playwright.sync_api import Page, sync_playwright
 
-from app.playwright_setup import create_browser_context, ensure_browsers_path, launch_browser
+from app.playwright_setup import (
+    create_browser_context,
+    ensure_browsers_path,
+    headless_mode,
+    launch_browser,
+)
 
 GOOGLE_SEARCH_URL = "https://www.google.com/search"
 DEFAULT_MAX_RESULTS = 100
@@ -24,6 +29,7 @@ RESULTS_PER_PAGE = 10
 DEFAULT_COUNTRY = "in"
 DEFAULT_LANGUAGE = "en"
 DEFAULT_PAGE_DELAY_SECONDS = 5.0
+DEFAULT_CAPTCHA_WAIT_SECONDS = 180.0
 PAGE_LOAD_TIMEOUT_MS = 30000
 ORGANIC_WAIT_TIMEOUT_MS = 15000
 PARSE_RETRY_COUNT = 3
@@ -160,6 +166,44 @@ def is_google_host(host: str) -> bool:
     return host == "google.com" or host.endswith(".google.com")
 
 
+def captcha_wait_seconds() -> float:
+    raw = os.getenv("CAPTCHA_WAIT_SECONDS", str(DEFAULT_CAPTCHA_WAIT_SECONDS)).strip()
+    try:
+        return max(30.0, float(raw))
+    except ValueError:
+        return DEFAULT_CAPTCHA_WAIT_SECONDS
+
+
+def wait_for_manual_captcha(page: Page) -> bool:
+    """In visible browser mode, wait for the user to solve CAPTCHA manually."""
+    if headless_mode() or not is_blocked(page):
+        return not is_blocked(page)
+
+    deadline = time.monotonic() + captcha_wait_seconds()
+    poll_ms = 2000
+
+    while time.monotonic() < deadline:
+        if not is_blocked(page):
+            page.wait_for_timeout(1000)
+            return True
+        page.wait_for_timeout(poll_ms)
+
+    return not is_blocked(page)
+
+
+def ensure_not_blocked(page: Page) -> None:
+    if not is_blocked(page):
+        return
+
+    if wait_for_manual_captcha(page):
+        return
+
+    raise GoogleBlockedError(
+        "Google blocked the request (CAPTCHA or unusual traffic). "
+        "Solve the CAPTCHA in the browser window or try again later."
+    )
+
+
 def is_blocked(page: Page) -> bool:
     current_url = (page.url or "").lower()
     if "/sorry/" in current_url or "google.com/sorry" in current_url:
@@ -231,6 +275,7 @@ def warm_up_google_session(page: Page) -> None:
 
     page.goto("https://www.google.com/ncr", wait_until="domcontentloaded", timeout=PAGE_LOAD_TIMEOUT_MS)
     dismiss_consent_if_present(page)
+    ensure_not_blocked(page)
     page.wait_for_timeout(1000)
     _session_warmed = True
 
@@ -314,12 +359,9 @@ def load_organic_results(page: Page, keyword: str, start: int) -> list[OrganicRe
         raise GoogleBlockedError(f"Google returned HTTP {response.status}.")
 
     dismiss_consent_if_present(page)
+    ensure_not_blocked(page)
     wait_for_organic_results(page)
-
-    if is_blocked(page):
-        raise GoogleBlockedError(
-            "Google blocked the request (CAPTCHA or unusual traffic). Try again later."
-        )
+    ensure_not_blocked(page)
 
     for attempt in range(PARSE_RETRY_COUNT):
         page.evaluate("window.scrollTo(0, document.body.scrollHeight)")

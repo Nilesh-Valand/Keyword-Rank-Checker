@@ -20,6 +20,7 @@ from app.google_scraper import (
     GoogleBlockedError,
     close_browser_session,
 )
+from app.playwright_setup import headless_mode
 from app.scrape_guard import (
     ScrapeBusyError,
     ScrapeCooldownError,
@@ -587,10 +588,12 @@ class JobManager:
                 wait_for = max(1, int(exc.retry_after_seconds + 0.999))
                 message = f"Waiting {wait_for}s before retry..."
             except GoogleBlockedError as exc:
-                # Google 429 / CAPTCHA — cool down, reset browser, then retry.
+                # Google 429 / CAPTCHA — cool down, then retry.
+                # Keep the visible browser session so a solved CAPTCHA is not lost.
                 wait_for = min(180, 45 + attempt * 30)
                 apply_rate_limit_penalty(wait_for)
-                close_browser_session()
+                if headless_mode():
+                    close_browser_session()
                 message = (
                     f"Google rate limit. Waiting {wait_for}s then retrying..."
                     if "429" in str(exc)

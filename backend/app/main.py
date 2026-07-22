@@ -24,7 +24,7 @@ from app.google_scraper import (
     search_language,
 )
 from app.job_queue import job_manager
-from app.playwright_setup import ensure_browsers_path
+from app.playwright_setup import ensure_browsers_path, headless_mode
 from app.scrape_guard import (
     ScrapeBusyError,
     ScrapeCooldownError,
@@ -192,7 +192,8 @@ def run_rank_check(domain: str, keyword: str, force_refresh: bool = False) -> di
         try:
             rank_result = find_domain_rank(target_domain, cleaned_keyword)
         except GoogleBlockedError:
-            close_browser_session()
+            if headless_mode():
+                close_browser_session()
             raise
 
     if rank_result.found:

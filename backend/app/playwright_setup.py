@@ -17,6 +17,11 @@ DESKTOP_USER_AGENT = (
 BROWSER_LAUNCH_ARGS = ["--disable-blink-features=AutomationControlled"]
 
 
+def headless_mode() -> bool:
+    raw = os.getenv("PLAYWRIGHT_HEADLESS", "true").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
 def ensure_browsers_path() -> Path:
     configured = os.getenv("PLAYWRIGHT_BROWSERS_PATH", "").strip()
     if configured:
@@ -33,7 +38,7 @@ def ensure_browsers_path() -> Path:
 
 def launch_browser(playwright):
     launch_kwargs = {
-        "headless": True,
+        "headless": headless_mode(),
         "args": BROWSER_LAUNCH_ARGS,
         "ignore_default_args": ["--enable-automation"],
     }
